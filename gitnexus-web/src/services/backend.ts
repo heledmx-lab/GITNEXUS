@@ -228,3 +228,71 @@ export const fetchClusterDetail = async (
   await assertOk(response);
   return response.json();
 };
+
+// ── Chat Session Management ────────────────────────────────────────────────
+
+export interface ChatSession {
+  id: string;
+  name: string;
+  repoName?: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: any[];
+  modelProvider?: string;  // LLM provider used (e.g., 'openai', 'gemini', 'anthropic')
+  modelName?: string;      // Model name used (e.g., 'gpt-4o', 'gemini-2.0-flash')
+}
+
+/**
+ * Fetch all chat sessions from the server.
+ * @param repoName - Optional repo name to filter sessions. If not provided, loads from global.json
+ */
+export const fetchAllSessions = async (repoName?: string): Promise<ChatSession[]> => {
+  const url = repoName
+    ? `${backendUrl}/api/sessions?repo=${encodeURIComponent(repoName)}`
+    : `${backendUrl}/api/sessions`;
+  const response = await fetchWithTimeout(url);
+  await assertOk(response);
+  return response.json() as Promise<ChatSession[]>;
+};
+
+/**
+ * Fetch a specific session by ID.
+ */
+export const fetchSession = async (sessionId: string): Promise<ChatSession> => {
+  const response = await fetchWithTimeout(`${backendUrl}/api/sessions/${encodeURIComponent(sessionId)}`);
+  await assertOk(response);
+  return response.json() as Promise<ChatSession>;
+};
+
+/**
+ * Save or update a session on the server.
+ */
+export const saveSessionToServer = async (session: ChatSession): Promise<ChatSession> => {
+  const response = await fetchWithTimeout(`${backendUrl}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(session),
+  });
+  await assertOk(response);
+  return response.json() as Promise<ChatSession>;
+};
+
+/**
+ * Delete a session from the server.
+ */
+export const deleteSessionFromServer = async (sessionId: string): Promise<void> => {
+  const response = await fetchWithTimeout(`${backendUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  });
+  await assertOk(response);
+};
+
+/**
+ * Clear all sessions from the server.
+ */
+export const clearAllSessionsFromServer = async (): Promise<void> => {
+  const response = await fetchWithTimeout(`${backendUrl}/api/sessions`, {
+    method: 'DELETE',
+  });
+  await assertOk(response);
+};

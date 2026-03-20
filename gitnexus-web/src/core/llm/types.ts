@@ -236,6 +236,20 @@ export interface AgentStep {
 }
 
 /**
+ * Chat conversation session for history management
+ */
+export interface ChatSession {
+  id: string;
+  name: string;
+  repoName?: string;  // Associated repository name
+  createdAt: number;
+  updatedAt: number;
+  messages: ChatMessage[];
+  modelProvider?: string;  // LLM provider used (e.g., 'openai', 'gemini', 'anthropic')
+  modelName?: string;      // Model name used (e.g., 'gpt-4o', 'gemini-2.0-flash')
+}
+
+/**
  * Graph schema information for LLM context
  */
 export const GRAPH_SCHEMA_DESCRIPTION = `

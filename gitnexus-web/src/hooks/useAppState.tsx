@@ -7,12 +7,25 @@ import { DEFAULT_VISIBLE_LABELS } from '../lib/constants';
 import type { IngestionWorkerApi } from '../workers/ingestion.worker';
 import type { FileEntry } from '../services/zip';
 import type { EmbeddingProgress, SemanticSearchResult } from '../core/embeddings/types';
-import type { LLMSettings, ProviderConfig, AgentStreamChunk, ChatMessage, ToolCallInfo, MessageStep } from '../core/llm/types';
+import type { LLMSettings, ProviderConfig, AgentStreamChunk, ChatMessage, ToolCallInfo, MessageStep, ChatSession } from '../core/llm/types';
 import { loadSettings, getActiveProviderConfig, saveSettings } from '../core/llm/settings-service';
 import type { AgentMessage } from '../core/llm/agent';
+import { saveSession, loadSession, getAllSessions, deleteSession, getSessionsByRepo } from '../core/llm/chat-session-service';
 import { DEFAULT_VISIBLE_EDGES, type EdgeType } from '../lib/constants';
 import type { RepoSummary, ConnectToServerResult } from '../services/server-connection';
 import { fetchRepos, connectToServer } from '../services/server-connection';
+
+/**
+ * Helper function to get sessions filtered by repo if available
+ */
+async function getFilteredSessions(repoName: string | null): Promise<ChatSession[]> {
+  if (repoName) {
+    return await getSessionsByRepo(repoName);
+  }
+  // When no repo is selected, show all sessions from all repo files
+  // This reads from all known repo session files
+  return await getAllSessions();
+}
 
 export type ViewMode = 'onboarding' | 'loading' | 'exploring';
 export type RightPanelTab = 'code' | 'chat';
@@ -75,6 +88,12 @@ interface AppState {
   openCodePanel: () => void;
   openChatPanel: () => void;
 
+  // Panel widths (resizable)
+  leftPanelWidth: number;
+  setLeftPanelWidth: (width: number | ((prev: number) => number)) => void;
+  rightPanelWidth: number;
+  setRightPanelWidth: (width: number | ((prev: number) => number)) => void;
+
   // Filters
   visibleLabels: NodeLabel[];
   toggleLabelVisibility: (label: NodeLabel) => void;
@@ -116,6 +135,8 @@ interface AppState {
   // Multi-repo switching
   serverBaseUrl: string | null;
   setServerBaseUrl: (url: string | null) => void;
+  currentRepoName: string | null;
+  setCurrentRepoName: (name: string | null) => void;
   availableRepos: RepoSummary[];
   setAvailableRepos: (repos: RepoSummary[]) => void;
   switchRepo: (repoName: string) => Promise<void>;
@@ -152,13 +173,19 @@ interface AppState {
   chatMessages: ChatMessage[];
   isChatLoading: boolean;
   currentToolCalls: ToolCallInfo[];
+  currentSessionId: string | null;
+  chatSessions: ChatSession[];
 
   // LLM methods
   refreshLLMSettings: () => void;
-  initializeAgent: (overrideProjectName?: string) => Promise<void>;
+  initializeAgent: (overrideProjectName?: string, overrideRepoName?: string) => Promise<void>;
   sendChatMessage: (message: string) => Promise<void>;
   stopChatResponse: () => void;
   clearChat: () => void;
+  saveCurrentSession: () => void;
+  loadSession: (sessionId: string) => void;
+  deleteSession: (sessionId: string) => void;
+  refreshChatSessions: () => void;
 
   // Code References Panel
   codeReferences: CodeReference[];
@@ -187,6 +214,10 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
   // Right Panel
   const [isRightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('code');
+
+  // Panel widths (resizable)
+  const [leftPanelWidth, setLeftPanelWidth] = useState(280); // Default 280px
+  const [rightPanelWidth, setRightPanelWidth] = useState(480); // Default 480px (40% of 1200px)
 
   const openCodePanel = useCallback(() => {
     // Legacy API: used by graph/tree selection.
@@ -281,6 +312,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
 
   // Multi-repo switching
   const [serverBaseUrl, setServerBaseUrl] = useState<string | null>(null);
+  const [currentRepoName, setCurrentRepoName] = useState<string | null>(null);
   const [availableRepos, setAvailableRepos] = useState<RepoSummary[]>([]);
 
   // Embedding state
@@ -298,6 +330,16 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [currentToolCalls, setCurrentToolCalls] = useState<ToolCallInfo[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
+  // Refs to always hold the latest values — bypasses React stale-closure issues
+  // in Comlink proxy callbacks and post-stream save logic.
+  const currentSessionIdRef = useRef<string | null>(null);
+  const currentRepoNameRef = useRef<string | null>(null);
+
+  // Keep refs in sync with state
+  useEffect(() => { currentSessionIdRef.current = currentSessionId; }, [currentSessionId]);
+  useEffect(() => { currentRepoNameRef.current = currentRepoName; }, [currentRepoName]);
 
   // Code References Panel state
   const [codeReferences, setCodeReferences] = useState<CodeReference[]>([]);
@@ -467,12 +509,43 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
   }, []);
 
   const runQuery = useCallback(async (cypher: string): Promise<any[]> => {
+    // Server mode: use HTTP API
+    if (serverBaseUrl) {
+      try {
+        const body: any = { cypher };
+        if (currentRepoName) {
+          body.repo = currentRepoName;
+        }
+        const response = await fetch(`${serverBaseUrl}/query`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          throw new Error(errorData.error || `Server returned ${response.status}`);
+        }
+        const data = await response.json();
+        return data.result ?? data;
+      } catch (err) {
+        console.error('Server query failed:', err);
+        throw err;
+      }
+    }
+    
+    // Local mode: use worker
     const api = apiRef.current;
     if (!api) throw new Error('Worker not initialized');
     return api.runQuery(cypher);
-  }, []);
+  }, [serverBaseUrl, currentRepoName]);
 
   const isDatabaseReady = useCallback(async (): Promise<boolean> => {
+    // Server mode: always ready if connected
+    if (serverBaseUrl) {
+      return true;
+    }
+    
+    // Local mode: check worker
     const api = apiRef.current;
     if (!api) return false;
     try {
@@ -480,7 +553,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     } catch {
       return false;
     }
-  }, []);
+  }, [serverBaseUrl]);
 
   // Embedding methods
   const startEmbeddings = useCallback(async (forceDevice?: 'webgpu' | 'wasm'): Promise<void> => {
@@ -565,7 +638,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     setLLMSettings(loadSettings());
   }, []);
 
-  const initializeAgent = useCallback(async (overrideProjectName?: string): Promise<void> => {
+  const initializeAgent = useCallback(async (overrideProjectName?: string, overrideRepoName?: string): Promise<void> => {
     const api = apiRef.current;
     if (!api) {
       setAgentError('Worker not initialized');
@@ -584,7 +657,25 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     try {
       // Use override if provided (for fresh loads), fallback to state (for re-init)
       const effectiveProjectName = overrideProjectName || projectName || 'project';
-      const result = await api.initializeAgent(config, effectiveProjectName);
+      const effectiveRepoName = overrideRepoName !== undefined ? overrideRepoName : currentRepoName;
+      
+      let result;
+      // Server mode: use backend agent
+      if (serverBaseUrl) {
+        // Convert fileContents Map to entries array for Comlink transfer
+        const fileContentsEntries = Array.from(fileContents.entries());
+        result = await api.initializeBackendAgent(
+          config,
+          serverBaseUrl,
+          effectiveRepoName || '',
+          fileContentsEntries,
+          effectiveProjectName
+        );
+      } else {
+        // Local mode: use local agent
+        result = await api.initializeAgent(config, effectiveProjectName);
+      }
+      
       if (result.success) {
         setIsAgentReady(true);
         setAgentError(null);
@@ -602,7 +693,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     } finally {
       setIsAgentInitializing(false);
     }
-  }, [projectName]);
+  }, [projectName, serverBaseUrl, currentRepoName, fileContents]);
 
   const sendChatMessage = useCallback(async (message: string): Promise<void> => {
     const api = apiRef.current;
@@ -663,6 +754,9 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     // Keep toolCalls for backwards compat and currentToolCalls state
     const toolCallsForMessage: ToolCallInfo[] = [];
     let stepCounter = 0;
+    // Track the full message list locally (independent of React state) for session saving.
+    // This avoids stale-closure and async-render-timing issues when saving after stream ends.
+    const localMessages: ChatMessage[] = [...chatMessages, userMessage];
 
     // Helper to update the message with current steps
     const updateMessage = () => {
@@ -673,20 +767,34 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
         .filter(Boolean);
       const content = contentParts.join('\n\n');
 
+      const existingLocal = localMessages.find(m => m.id === assistantMessageId);
+      const newMessage: ChatMessage = {
+        id: assistantMessageId,
+        role: 'assistant' as const,
+        content,
+        steps: [...stepsForMessage],
+        toolCalls: [...toolCallsForMessage],
+        timestamp: existingLocal?.timestamp ?? Date.now(),
+      };
+
+      // Update localMessages (used for session saving — independent of React state)
+      if (existingLocal) {
+        const idx = localMessages.findIndex(m => m.id === assistantMessageId);
+        localMessages[idx] = newMessage;
+      } else {
+        localMessages.push(newMessage);
+      }
+
       setChatMessages(prev => {
         const existing = prev.find(m => m.id === assistantMessageId);
-        const newMessage: ChatMessage = {
-          id: assistantMessageId,
-          role: 'assistant' as const,
-          content,
-          steps: [...stepsForMessage],
-          toolCalls: [...toolCallsForMessage],
-          timestamp: existing?.timestamp ?? Date.now(),
+        const msg: ChatMessage = {
+          ...newMessage,
+          timestamp: existing?.timestamp ?? newMessage.timestamp,
         };
         if (existing) {
-          return prev.map(m => m.id === assistantMessageId ? newMessage : m);
+          return prev.map(m => m.id === assistantMessageId ? msg : m);
         } else {
-          return [...prev, newMessage];
+          return [...prev, msg];
         }
       });
     };
@@ -831,6 +939,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
               if (idx >= 0) {
                 toolCallsForMessage[idx] = {
                   ...toolCallsForMessage[idx],
+                  args: tc.args || toolCallsForMessage[idx].args, // Preserve args from result
                   result: tc.result,
                   status: 'completed'
                 };
@@ -848,6 +957,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
                   ...stepsForMessage[stepIdx],
                   toolCall: {
                     ...stepsForMessage[stepIdx].toolCall!,
+                    args: tc.args || stepsForMessage[stepIdx].toolCall!.args, // Preserve args from result
                     result: tc.result,
                     status: 'completed',
                   },
@@ -865,7 +975,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
                 }
                 if (targetIdx >= 0) {
                   return prev.map((t, i) => i === targetIdx
-                    ? { ...t, result: tc.result, status: 'completed' }
+                    ? { ...t, args: tc.args || t.args, result: tc.result, status: 'completed' }
                     : t
                   );
                 }
@@ -948,6 +1058,31 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
       });
 
       await api.chatStream(history, onChunk);
+
+      // Auto-save session after stream completes.
+      // Use localMessages (built locally in this function scope) and refs for sessionId/repoName
+      // to completely avoid React state stale-closure issues.
+      if (localMessages.length > 0) {
+        try {
+          const config = getActiveProviderConfig();
+          const latestSessionId = currentSessionIdRef.current;
+          const latestRepoName = currentRepoNameRef.current;
+          const session = await saveSession(
+            latestSessionId,
+            localMessages,
+            latestRepoName || undefined,
+            config?.provider,
+            config?.model
+          );
+          // Update both the ref and the state so subsequent messages use the correct session ID
+          currentSessionIdRef.current = session.id;
+          setCurrentSessionId(session.id);
+          const sessions = await getFilteredSessions(latestRepoName);
+          setChatSessions(sessions);
+        } catch (err) {
+          console.error('Failed to save session:', err);
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setAgentError(message);
@@ -966,15 +1101,97 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     }
   }, [isChatLoading]);
 
-  const clearChat = useCallback(() => {
+  const saveCurrentSession = useCallback(async () => {
+    if (chatMessages.length === 0) return;
+    
+    try {
+      const config = getActiveProviderConfig();
+      const session = await saveSession(
+        currentSessionId,
+        chatMessages,
+        currentRepoName || undefined,
+        config?.provider,
+        config?.model
+      );
+      setCurrentSessionId(session.id);
+      const sessions = await getFilteredSessions(currentRepoName);
+      setChatSessions(sessions);
+    } catch (err) {
+      console.error('Failed to save session:', err);
+    }
+  }, [chatMessages, currentSessionId, currentRepoName]);
+
+  const clearChat = useCallback(async () => {
+    // Save current session before clearing only if there are unsaved messages
+    // (i.e., there are messages but no currentSessionId yet — the auto-save on 'done'
+    // hasn't run yet, or the user manually started a chat without sending a full message)
+    if (chatMessages.length > 0 && !currentSessionId) {
+      try {
+        await saveCurrentSession();
+      } catch (err) {
+        console.error('Failed to save session before clearing:', err);
+      }
+    }
+    // Clear everything and reset session ID to start fresh
     setChatMessages([]);
     setCurrentToolCalls([]);
     setAgentError(null);
-  }, []);
+    setCurrentSessionId(null);
+  }, [chatMessages, currentSessionId, saveCurrentSession]);
+
+  const loadChatSession = useCallback(async (sessionId: string) => {
+    try {
+      const session = await loadSession(sessionId);
+      if (session) {
+        // Save current session first if it has messages and is different from the one being loaded
+        if (chatMessages.length > 0 && currentSessionId && currentSessionId !== sessionId) {
+          await saveCurrentSession();
+        }
+        setChatMessages(session.messages);
+        setCurrentSessionId(sessionId);
+        setRightPanelTab('chat');
+        setRightPanelOpen(true);
+      }
+    } catch (err) {
+      console.error('Failed to load session:', err);
+    }
+  }, [chatMessages, currentSessionId, saveCurrentSession]);
+
+  const deleteChatSession = useCallback(async (sessionId: string) => {
+    try {
+      await deleteSession(sessionId);
+      const sessions = await getFilteredSessions(currentRepoName);
+      setChatSessions(sessions);
+      if (currentSessionId === sessionId) {
+        setCurrentSessionId(null);
+      }
+    } catch (err) {
+      console.error('Failed to delete session:', err);
+    }
+  }, [currentSessionId, currentRepoName]);
+
+  const refreshChatSessions = useCallback(async () => {
+    try {
+      const sessions = await getFilteredSessions(currentRepoName);
+      setChatSessions(sessions);
+    } catch (err) {
+      console.error('Failed to refresh sessions:', err);
+    }
+  }, [currentRepoName]);
+
+  // Load chat sessions from localStorage on mount
+  useEffect(() => {
+    refreshChatSessions();
+  }, [refreshChatSessions]);
 
   // Switch to a different repo on the connected server
   const switchRepo = useCallback(async (repoName: string) => {
     if (!serverBaseUrl) return;
+
+    // Save current session before switching if there are messages
+    if (chatMessages.length > 0) {
+      saveCurrentSession();
+    }
 
     setProgress({ phase: 'extracting', percent: 0, message: 'Switching repository...', detail: `Loading ${repoName}` });
     setViewMode('loading');
@@ -1007,6 +1224,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
       const repoPath = result.repoInfo.repoPath;
       const pName = result.repoInfo.name || repoPath.split('/').pop() || 'server-project';
       setProjectName(pName);
+      setCurrentRepoName(repoName || null);
 
       const graph = createKnowledgeGraph();
       for (const node of result.nodes) graph.addNode(node);
@@ -1019,7 +1237,12 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
 
       setViewMode('exploring');
 
-      if (getActiveProviderConfig()) initializeAgent(pName);
+      // Clear chat and session when switching repos
+      setChatMessages([]);
+      setCurrentSessionId(null);
+      setCurrentToolCalls([]);
+
+      if (getActiveProviderConfig()) initializeAgent(pName, repoName);
 
       startEmbeddings().catch((err) => {
         if (err?.name === 'WebGPUNotAvailableError' || err?.message?.includes('WebGPU')) {
@@ -1106,6 +1329,10 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     setRightPanelTab,
     openCodePanel,
     openChatPanel,
+    leftPanelWidth,
+    setLeftPanelWidth,
+    rightPanelWidth,
+    setRightPanelWidth,
     visibleLabels,
     toggleLabelVisibility,
     visibleEdgeTypes,
@@ -1135,6 +1362,8 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     // Multi-repo switching
     serverBaseUrl,
     setServerBaseUrl,
+    currentRepoName,
+    setCurrentRepoName,
     availableRepos,
     setAvailableRepos,
     switchRepo,
@@ -1163,12 +1392,18 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
     chatMessages,
     isChatLoading,
     currentToolCalls,
+    currentSessionId,
+    chatSessions,
     // LLM methods
     refreshLLMSettings,
     initializeAgent,
     sendChatMessage,
     stopChatResponse,
     clearChat,
+    saveCurrentSession,
+    loadSession: loadChatSession,
+    deleteSession: deleteChatSession,
+    refreshChatSessions,
     // Code References Panel
     codeReferences,
     isCodePanelOpen,
