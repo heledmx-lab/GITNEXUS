@@ -64,6 +64,56 @@ describe('generateAIContextFiles', () => {
     expect(starts).toBe(1);
   });
 
+  it('creates .github/copilot-instructions.md when enabled', async () => {
+    const stats = { nodes: 42, edges: 84, processes: 3 };
+
+    await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats, [], 'github', true);
+
+    const copilotPath = path.join(tmpDir, '.github', 'copilot-instructions.md');
+    const content = await fs.readFile(copilotPath, 'utf-8');
+    expect(content).toContain('gitnexus:start');
+    expect(content).toContain('gitnexus:end');
+    expect(content).toContain('TestProject');
+  });
+
+  it('does not create .github/copilot-instructions.md for claude layout', async () => {
+    const stats = { nodes: 7, edges: 14, processes: 1 };
+    const copilotPath = path.join(tmpDir, '.github', 'copilot-instructions.md');
+
+    await fs.rm(copilotPath, { force: true });
+    await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats, [], 'claude', true);
+
+    await expect(fs.access(copilotPath)).rejects.toThrow();
+  });
+
+  it('creates .github/copilot-instructions.md for dual layout', async () => {
+    const stats = { nodes: 19, edges: 38, processes: 2 };
+    const copilotPath = path.join(tmpDir, '.github', 'copilot-instructions.md');
+
+    await fs.rm(copilotPath, { force: true });
+    await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats, [], 'dual', true);
+
+    const content = await fs.readFile(copilotPath, 'utf-8');
+    expect(content).toContain('gitnexus:start');
+    expect(content).toContain('gitnexus:end');
+  });
+
+  it('appends and then updates marker-scoped section in existing copilot file', async () => {
+    const stats = { nodes: 11, edges: 22, processes: 2 };
+    const copilotPath = path.join(tmpDir, '.github', 'copilot-instructions.md');
+    await fs.mkdir(path.dirname(copilotPath), { recursive: true });
+    await fs.writeFile(copilotPath, '# Team Copilot Instructions\n\nKeep this section.\n', 'utf-8');
+
+    await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats, [], 'github', true);
+    await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats, [], 'github', true);
+
+    const content = await fs.readFile(copilotPath, 'utf-8');
+    const starts = (content.match(/gitnexus:start/g) || []).length;
+    expect(starts).toBe(1);
+    expect(content).toContain('Team Copilot Instructions');
+    expect(content).toContain('Keep this section.');
+  });
+
   it('installs skills files', async () => {
     const stats = { nodes: 10 };
     const result = await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats);
