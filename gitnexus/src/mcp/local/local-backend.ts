@@ -18,8 +18,13 @@ import {
   cleanupOldKuzuFiles,
   type RegistryEntry,
 } from '../../storage/repo-manager.js';
+import type { DbConfig, NeptuneDbConfig, IDbQueryAdapter } from '../../core/db/interfaces.js';
+import { LbugQueryAdapter } from '../../core/db/lbug-query-adapter.js';
+import { NeptuneAdapter } from '../../core/db/neptune/neptune-adapter.js';
+import { invalidateNeptuneEmbeddingCache } from '../../core/db/neptune/neptune-vector-search.js';
 // AI context generation is CLI-only (gitnexus analyze)
 // import { generateAIContextFiles } from '../../cli/ai-context.js';
+
 
 /**
  * Quick test-file detection for filtering impact results.
@@ -82,12 +87,18 @@ interface RepoHandle {
   indexedAt: string;
   lastCommit: string;
   stats?: RegistryEntry['stats'];
+  /** DB backend config — present when repo has a non-default DB (e.g. Neptune) */
+  db?: DbConfig;
+  /** Embedding config used during indexing — for query-time provider matching */
+  embedding?: { provider: string; model: string; dimensions: number; endpoint?: string };
 }
 
 export class LocalBackend {
   private repos: Map<string, RepoHandle> = new Map();
   private contextCache: Map<string, CodebaseContext> = new Map();
   private initializedRepos: Set<string> = new Set();
+  /** Per-repo query adapters (LbugQueryAdapter or NeptuneAdapter) */
+  private adapters = new Map<string, IDbQueryAdapter>();
   private reinitPromises: Map<string, Promise<void>> = new Map();
   private lastStalenessCheck: Map<string, number> = new Map();
 
@@ -108,6 +119,9 @@ export class LocalBackend {
    * LadybugDB connections for removed repos are NOT closed (they idle-timeout naturally).
    */
   private async refreshRepos(): Promise<void> {
+    // Clear stale Neptune embedding cache when repos refresh (re-indexing may have occurred)
+    invalidateNeptuneEmbeddingCache();
+
     const entries = await listRegisteredRepos({ validate: true });
     const freshIds = new Set<string>();
 
@@ -134,6 +148,8 @@ export class LocalBackend {
         indexedAt: entry.indexedAt,
         lastCommit: entry.lastCommit,
         stats: entry.stats,
+        db: entry.db,
+        embedding: entry.embedding,
       };
 
       this.repos.set(id, handle);
@@ -157,6 +173,11 @@ export class LocalBackend {
         this.repos.delete(id);
         this.contextCache.delete(id);
         this.initializedRepos.delete(id);
+        const adapter = this.adapters.get(id);
+        if (adapter) {
+          adapter.close().catch(() => {});
+          this.adapters.delete(id);
+        }
       }
     }
   }
@@ -245,6 +266,40 @@ export class LocalBackend {
     return null; // Multiple repos, no param — ambiguous
   }
 
+  // ─── Adapter Factory ────────────────────────────────────────────────
+
+  /**
+   * Get or create the query adapter for a repo.
+   * Must be called after ensureInitialized().
+   */
+  private getAdapter(repoId: string): IDbQueryAdapter {
+    const cached = this.adapters.get(repoId);
+    if (cached) return cached;
+
+    const handle = this.repos.get(repoId);
+    if (!handle) throw new Error(`Unknown repo: ${repoId}`);
+
+    let adapter: IDbQueryAdapter;
+    if (handle.db?.type === 'neptune') {
+      adapter = new NeptuneAdapter(handle.db as NeptuneDbConfig);
+    } else {
+      adapter = new LbugQueryAdapter(
+        repoId,
+        (cypher) => executeQuery(repoId, cypher),
+        (cypher, params) => executeParameterized(repoId, cypher, params),
+      );
+    }
+
+    this.adapters.set(repoId, adapter);
+    return adapter;
+  }
+
+  /** Check if a repo uses Neptune backend */
+  private isNeptune(repoId: string): boolean {
+    const handle = this.repos.get(repoId);
+    return handle?.db?.type === 'neptune';
+  }
+
   // ─── Lazy LadybugDB Init ────────────────────────────────────────────
 
   private async ensureInitialized(repoId: string): Promise<void> {
@@ -252,8 +307,18 @@ export class LocalBackend {
     const pending = this.reinitPromises.get(repoId);
     if (pending) return pending;
 
+
     const handle = this.repos.get(repoId);
     if (!handle) throw new Error(`Unknown repo: ${repoId}`);
+
+    // Neptune path: create adapter if not yet registered (HTTP stateless — no init needed)
+    if (handle.db?.type === 'neptune') {
+      if (!this.adapters.has(repoId)) {
+        this.getAdapter(repoId); // lazily creates and caches
+      }
+      this.initializedRepos.add(repoId);
+      return;
+    }
 
     // Check if the index was rebuilt since we opened the connection (#297).
     // Throttle staleness checks to at most once per 5 seconds per repo to
@@ -402,10 +467,29 @@ export class LocalBackend {
     
     // Step 1: Run hybrid search to get matching symbols
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
-    const [bm25Results, semanticResults] = await Promise.all([
-      this.bm25Search(repo, searchQuery, searchLimit),
-      this.semanticSearch(repo, searchQuery, searchLimit),
-    ]);
+    const isNeptune = this.isNeptune(repo.id);
+
+    let bm25Results: any[];
+    let semanticResults: any[];
+
+    if (isNeptune) {
+      [bm25Results, semanticResults] = await Promise.all([
+        this.runParameterized(repo.id, `
+          MATCH (n)
+          WHERE toLower(n.name) CONTAINS toLower($q)
+          RETURN n.id AS nodeId, n.name AS name, labels(n)[0] AS type,
+                 n.filePath AS filePath, n.startLine AS startLine, 1.0 AS score
+          ORDER BY n.name
+          LIMIT 50
+        `, { q: searchQuery }),
+        this.semanticSearch(repo, searchQuery, searchLimit),
+      ]);
+    } else {
+      [bm25Results, semanticResults] = await Promise.all([
+        this.bm25Search(repo, searchQuery, searchLimit),
+        this.semanticSearch(repo, searchQuery, searchLimit),
+      ]);
+    }
     
     // Merge via reciprocal rank fusion
     const scoreMap = new Map<string, { score: number; data: any }>();
@@ -457,7 +541,7 @@ export class LocalBackend {
       // Find processes this symbol participates in
       let processRows: any[] = [];
       try {
-        processRows = await executeParameterized(repo.id, `
+        processRows = await this.runParameterized(repo.id, `
           MATCH (n {id: $nodeId})-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.id AS pid, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount, r.step AS step
         `, { nodeId: sym.nodeId });
@@ -467,7 +551,7 @@ export class LocalBackend {
       let cohesion = 0;
       let module: string | undefined;
       try {
-        const cohesionRows = await executeParameterized(repo.id, `
+        const cohesionRows = await this.runParameterized(repo.id, `
           MATCH (n {id: $nodeId})-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           RETURN c.cohesion AS cohesion, c.heuristicLabel AS module
           LIMIT 1
@@ -482,7 +566,7 @@ export class LocalBackend {
       let content: string | undefined;
       if (includeContent) {
         try {
-          const contentRows = await executeParameterized(repo.id, `
+          const contentRows = await this.runParameterized(repo.id, `
             MATCH (n {id: $nodeId})
             RETURN n.content AS content
           `, { nodeId: sym.nodeId });
@@ -600,7 +684,7 @@ export class LocalBackend {
     for (const bm25Result of bm25Results) {
       const fullPath = bm25Result.filePath;
       try {
-        const symbols = await executeParameterized(repo.id, `
+        const symbols = await this.runParameterized(repo.id, `
           MATCH (n)
           WHERE n.filePath = $filePath
           RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
@@ -647,8 +731,47 @@ export class LocalBackend {
    */
   private async semanticSearch(repo: RepoHandle, query: string, limit: number): Promise<any[]> {
     try {
-      // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
-      const tableCheck = await executeQuery(repo.id, `MATCH (e:CodeEmbedding) RETURN COUNT(*) AS cnt LIMIT 1`);
+      // Neptune path: use app-side cosine similarity search
+      if (repo.db?.type === 'neptune') {
+        const { embedQuery } = await import('../core/embedder.js');
+        const queryVec = await embedQuery(query);
+        const { neptuneSemanticSearch } = await import('../../core/db/neptune/neptune-vector-search.js');
+        const adapter = this.adapters.get(repo.id) as NeptuneAdapter | undefined;
+        if (!adapter) return [];
+        const rawResults = await neptuneSemanticSearch(adapter, queryVec, limit);
+
+        const results: any[] = [];
+        for (const embRow of rawResults) {
+          const nodeId = embRow.nodeId;
+          const distance = embRow.distance;
+          const labelEndIdx = nodeId.indexOf(':');
+          const label = labelEndIdx > 0 ? nodeId.substring(0, labelEndIdx) : 'Unknown';
+          if (!VALID_NODE_LABELS.has(label)) continue;
+
+          try {
+            const nodeQuery = label === 'File'
+              ? `MATCH (n:File {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath`
+              : `MATCH (n:\`${label}\` {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine`;
+            const nodeRows = await this.runParameterized(repo.id, nodeQuery, { nodeId });
+            if (nodeRows.length > 0) {
+              const nodeRow = nodeRows[0];
+              results.push({
+                nodeId,
+                name: nodeRow.name ?? nodeRow[0] ?? '',
+                type: label,
+                filePath: nodeRow.filePath ?? nodeRow[1] ?? '',
+                distance,
+                startLine: label !== 'File' ? (nodeRow.startLine ?? nodeRow[2]) : undefined,
+                endLine: label !== 'File' ? (nodeRow.endLine ?? nodeRow[3]) : undefined,
+              });
+            }
+          } catch {}
+        }
+        return results;
+      }
+
+      // LadybugDB path: use vector index
+      const tableCheck = await this.runQuery(repo.id, `MATCH (e:CodeEmbedding) RETURN COUNT(*) AS cnt LIMIT 1`);
       if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) return [];
 
       const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
@@ -666,7 +789,7 @@ export class LocalBackend {
         ORDER BY distance
       `;
       
-      const embResults = await executeQuery(repo.id, vectorQuery);
+      const embResults = await this.runQuery(repo.id, vectorQuery);
       
       if (embResults.length === 0) return [];
       
@@ -687,7 +810,7 @@ export class LocalBackend {
             ? `MATCH (n:File {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath`
             : `MATCH (n:\`${label}\` {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine`;
 
-          const nodeRows = await executeParameterized(repo.id, nodeQuery, { nodeId });
+          const nodeRows = await this.runParameterized(repo.id, nodeQuery, { nodeId });
           if (nodeRows.length > 0) {
             const nodeRow = nodeRows[0];
             results.push({
@@ -710,7 +833,7 @@ export class LocalBackend {
     }
   }
 
-  async executeCypher(repoName: string, query: string): Promise<any> {
+  async executeCypher(repoName: string | undefined, query: string): Promise<any> {
     const repo = await this.resolveRepo(repoName);
     return this.cypher(repo, { query });
   }
@@ -718,7 +841,8 @@ export class LocalBackend {
   private async cypher(repo: RepoHandle, params: { query: string }): Promise<any> {
     await this.ensureInitialized(repo.id);
 
-    if (!isLbugReady(repo.id)) {
+    const isNeptuneRepo = this.isNeptune(repo.id);
+    if (!isNeptuneRepo && !isLbugReady(repo.id)) {
       return { error: 'LadybugDB not ready. Index may be corrupted.' };
     }
 
@@ -728,7 +852,7 @@ export class LocalBackend {
     }
 
     try {
-      const result = await executeQuery(repo.id, params.query);
+      const result = await this.runQuery(repo.id, params.query);
       return result;
     } catch (err: any) {
       return { error: err.message || 'Query failed' };
@@ -764,6 +888,117 @@ export class LocalBackend {
       row_count: result.length,
     };
   }
+
+  // ─── HTTP API Helpers ──────────────────────────────────────────
+
+  /**
+   * Text search for the HTTP API layer.
+   * Routes through the correct backend (FTS for LadybugDB, CONTAINS for Neptune).
+   */
+  async searchForApi(
+    repoName: string | undefined,
+    query: string,
+    limit: number,
+  ): Promise<any[]> {
+    const repo = await this.resolveRepo(repoName);
+    await this.ensureInitialized(repo.id);
+
+    if (this.isNeptune(repo.id)) {
+      return this.getAdapter(repo.id).executeParameterized(`
+        MATCH (n)
+        WHERE toLower(n.name) CONTAINS toLower($q)
+        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+        LIMIT ${limit}
+      `, { q: query });
+    }
+
+    // LadybugDB path: hybrid search (BM25 + optional semantic)
+    const { searchFTSFromLbug } = await import('../../core/search/bm25-index.js');
+    const { hybridSearch } = await import('../../core/search/hybrid-search.js');
+    const { isEmbedderReady } = await import('../../core/embeddings/embedder.js');
+
+    if (isEmbedderReady()) {
+      const { semanticSearch } = await import('../../core/embeddings/embedding-pipeline.js');
+      return hybridSearch(query, limit, (cypher: string) => executeQuery(repo.id, cypher), semanticSearch);
+    }
+    // Pass repo.id so the MCP connection pool is used (not the legacy single-connection path)
+    return searchFTSFromLbug(query, limit, repo.id);
+  }
+
+  /**
+   * Get full graph for the HTTP API layer.
+   * Returns null for Neptune repos (graph visualization not supported).
+   */
+  async getGraphForApi(repoName: string | undefined): Promise<{ nodes: any[]; relationships: any[] } | null> {
+    const repo = await this.resolveRepo(repoName);
+    await this.ensureInitialized(repo.id);
+
+    if (this.isNeptune(repo.id)) {
+      return null; // Graph visualization not supported for Neptune
+    }
+
+    const { NODE_TABLES } = await import('../../core/lbug/schema.js');
+    const adapter = this.getAdapter(repo.id);
+
+    const nodes: any[] = [];
+    for (const table of NODE_TABLES) {
+      try {
+        let query = '';
+        if (table === 'File') {
+          query = `MATCH (n:File) RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.content AS content`;
+        } else if (table === 'Folder') {
+          query = `MATCH (n:Folder) RETURN n.id AS id, n.name AS name, n.filePath AS filePath`;
+        } else if (table === 'Community') {
+          query = `MATCH (n:Community) RETURN n.id AS id, n.label AS label, n.heuristicLabel AS heuristicLabel, n.cohesion AS cohesion, n.symbolCount AS symbolCount`;
+        } else if (table === 'Process') {
+          query = `MATCH (n:Process) RETURN n.id AS id, n.label AS label, n.heuristicLabel AS heuristicLabel, n.processType AS processType, n.stepCount AS stepCount, n.communities AS communities, n.entryPointId AS entryPointId, n.terminalId AS terminalId`;
+        } else {
+          query = `MATCH (n:${table}) RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine, n.content AS content`;
+        }
+        const rows = await adapter.executeQuery(query);
+        for (const row of rows) {
+          nodes.push({
+            id: row.id ?? (row as any)[0],
+            label: table,
+            properties: {
+              name: row.name ?? row.label ?? (row as any)[1],
+              filePath: row.filePath ?? (row as any)[2],
+              startLine: row.startLine,
+              endLine: row.endLine,
+              content: row.content,
+              heuristicLabel: row.heuristicLabel,
+              cohesion: row.cohesion,
+              symbolCount: row.symbolCount,
+              processType: row.processType,
+              stepCount: row.stepCount,
+              communities: row.communities,
+              entryPointId: row.entryPointId,
+              terminalId: row.terminalId,
+            },
+          });
+        }
+      } catch {
+        // ignore empty tables
+      }
+    }
+
+    const relRows = await adapter.executeQuery(
+      `MATCH (a)-[r:CodeRelation]->(b) RETURN a.id AS sourceId, b.id AS targetId, r.type AS type, r.confidence AS confidence, r.reason AS reason, r.step AS step`
+    );
+    const relationships = relRows.map((row: any) => ({
+      id: `${row.sourceId}_${row.type}_${row.targetId}`,
+      type: row.type,
+      sourceId: row.sourceId,
+      targetId: row.targetId,
+      confidence: row.confidence,
+      reason: row.reason,
+      step: row.step,
+    }));
+
+    return { nodes, relationships };
+  }
+
+  // ─── Internal Helpers ──────────────────────────────────────────
 
   /**
    * Aggregate same-named clusters: group by heuristicLabel, sum symbols,
@@ -820,7 +1055,7 @@ export class LocalBackend {
       try {
         // Fetch more raw communities than the display limit so aggregation has enough data
         const rawLimit = Math.max(limit * 5, 200);
-        const clusters = await executeQuery(repo.id, `
+        const clusters = await this.runQuery(repo.id, `
           MATCH (c:Community)
           RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
           ORDER BY c.symbolCount DESC
@@ -841,7 +1076,7 @@ export class LocalBackend {
     
     if (params.showProcesses !== false) {
       try {
-        const processes = await executeQuery(repo.id, `
+        const processes = await this.runQuery(repo.id, `
           MATCH (p:Process)
           RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
           ORDER BY p.stepCount DESC
@@ -885,7 +1120,7 @@ export class LocalBackend {
     let symbols: any[];
     
     if (uid) {
-      symbols = await executeParameterized(repo.id, `
+      symbols = await this.runParameterized(repo.id, `
         MATCH (n {id: $uid})
         RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}
         LIMIT 1
@@ -906,7 +1141,7 @@ export class LocalBackend {
         queryParams = { symName: name! };
       }
 
-      symbols = await executeParameterized(repo.id, `
+      symbols = await this.runParameterized(repo.id, `
         MATCH (n) ${whereClause}
         RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}
         LIMIT 10
@@ -937,7 +1172,7 @@ export class LocalBackend {
     const symId = sym.id || sym[0];
 
     // Categorized incoming refs
-    const incomingRows = await executeParameterized(repo.id, `
+    const incomingRows = await this.runParameterized(repo.id, `
       MATCH (caller)-[r:CodeRelation]->(n {id: $symId})
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'HAS_METHOD', 'HAS_PROPERTY', 'OVERRIDES', 'ACCESSES']
       RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
@@ -945,7 +1180,7 @@ export class LocalBackend {
     `, { symId });
 
     // Categorized outgoing refs
-    const outgoingRows = await executeParameterized(repo.id, `
+    const outgoingRows = await this.runParameterized(repo.id, `
       MATCH (n {id: $symId})-[r:CodeRelation]->(target)
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'HAS_METHOD', 'HAS_PROPERTY', 'OVERRIDES', 'ACCESSES']
       RETURN r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
@@ -955,7 +1190,7 @@ export class LocalBackend {
     // Process participation
     let processRows: any[] = [];
     try {
-      processRows = await executeParameterized(repo.id, `
+      processRows = await this.runParameterized(repo.id, `
         MATCH (n {id: $symId})-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
         RETURN p.id AS pid, p.heuristicLabel AS label, r.step AS step, p.stepCount AS stepCount
       `, { symId });
@@ -1013,7 +1248,7 @@ export class LocalBackend {
     }
     
     if (type === 'cluster') {
-      const clusters = await executeParameterized(repo.id, `
+      const clusters = await this.runParameterized(repo.id, `
         MATCH (c:Community)
         WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
         RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
@@ -1032,7 +1267,7 @@ export class LocalBackend {
         weightedCohesion += (c.cohesion || 0) * s;
       }
 
-      const members = await executeParameterized(repo.id, `
+      const members = await this.runParameterized(repo.id, `
         MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
         WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
         RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
@@ -1055,7 +1290,7 @@ export class LocalBackend {
     }
     
     if (type === 'process') {
-      const processes = await executeParameterized(repo.id, `
+      const processes = await this.runParameterized(repo.id, `
         MATCH (p:Process)
         WHERE p.label = $processName OR p.heuristicLabel = $processName
         RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
@@ -1065,7 +1300,7 @@ export class LocalBackend {
 
       const proc = processes[0];
       const procId = proc.id || proc[0];
-      const steps = await executeParameterized(repo.id, `
+      const steps = await this.runParameterized(repo.id, `
         MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
         RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
         ORDER BY r.step
@@ -1138,7 +1373,7 @@ export class LocalBackend {
     for (const file of changedFiles) {
       const normalizedFile = file.replace(/\\/g, '/');
       try {
-        const symbols = await executeParameterized(repo.id, `
+        const symbols = await this.runParameterized(repo.id, `
           MATCH (n) WHERE n.filePath CONTAINS $filePath
           RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
           LIMIT 20
@@ -1159,7 +1394,7 @@ export class LocalBackend {
     const affectedProcesses = new Map<string, any>();
     for (const sym of changedSymbols) {
       try {
-        const procs = await executeParameterized(repo.id, `
+        const procs = await this.runParameterized(repo.id, `
           MATCH (n {id: $nodeId})-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.id AS pid, p.heuristicLabel AS label, p.processType AS processType, p.stepCount AS stepCount, r.step AS step
         `, { nodeId: sym.id });
@@ -1408,7 +1643,7 @@ export class LocalBackend {
     const relTypeFilter = relationTypes.map(t => `'${t}'`).join(', ');
     const confidenceFilter = minConfidence > 0 ? ` AND r.confidence >= ${minConfidence}` : '';
 
-    const targets = await executeParameterized(repo.id, `
+    const targets = await this.runParameterized(repo.id, `
       MATCH (n)
       WHERE n.name = $targetName
       RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
@@ -1434,7 +1669,7 @@ export class LocalBackend {
         : `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence`;
       
       try {
-        const related = await executeQuery(repo.id, query);
+        const related = await this.runQuery(repo.id, query);
         
         for (const rel of related) {
           const relId = rel.id || rel[1];
@@ -1491,14 +1726,14 @@ export class LocalBackend {
       // to preserve performance on unaffected platforms.
       const isArm64Mac = process.platform === 'darwin' && process.arch === 'arm64';
 
-      const processQuery = executeQuery(repo.id, `
+      const processQuery = this.runQuery(repo.id, `
         MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
         WHERE s.id IN [${allIds}]
         RETURN p.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep, p.stepCount AS stepCount
         ORDER BY hits DESC
         LIMIT 20
       `).catch(() => []);
-      const moduleQuery = () => executeQuery(repo.id, `
+      const moduleQuery = () => this.runQuery(repo.id, `
         MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
         WHERE s.id IN [${allIds}]
         RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
@@ -1506,7 +1741,7 @@ export class LocalBackend {
         LIMIT 20
       `).catch(() => []);
       const directModuleQuery = () => d1Ids
-        ? executeQuery(repo.id, `
+        ? this.runQuery(repo.id, `
             MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
             WHERE s.id IN [${d1Ids}]
             RETURN DISTINCT c.heuristicLabel AS name
@@ -1589,7 +1824,7 @@ export class LocalBackend {
 
     try {
       const rawLimit = Math.max(limit * 5, 200);
-      const clusters = await executeQuery(repo.id, `
+      const clusters = await this.runQuery(repo.id, `
         MATCH (c:Community)
         RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
         ORDER BY c.symbolCount DESC
@@ -1617,7 +1852,7 @@ export class LocalBackend {
     await this.ensureInitialized(repo.id);
 
     try {
-      const processes = await executeQuery(repo.id, `
+      const processes = await this.runQuery(repo.id, `
         MATCH (p:Process)
         RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
         ORDER BY p.stepCount DESC
@@ -1645,7 +1880,7 @@ export class LocalBackend {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo.id);
 
-    const clusters = await executeParameterized(repo.id, `
+    const clusters = await this.runParameterized(repo.id, `
       MATCH (c:Community)
       WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
       RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
@@ -1664,7 +1899,7 @@ export class LocalBackend {
       weightedCohesion += (c.cohesion || 0) * s;
     }
 
-    const members = await executeParameterized(repo.id, `
+    const members = await this.runParameterized(repo.id, `
       MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
       WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
       RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
@@ -1694,7 +1929,7 @@ export class LocalBackend {
     const repo = await this.resolveRepo(repoName);
     await this.ensureInitialized(repo.id);
 
-    const processes = await executeParameterized(repo.id, `
+    const processes = await this.runParameterized(repo.id, `
       MATCH (p:Process)
       WHERE p.label = $processName OR p.heuristicLabel = $processName
       RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
@@ -1704,7 +1939,7 @@ export class LocalBackend {
 
     const proc = processes[0];
     const procId = proc.id || proc[0];
-    const steps = await executeParameterized(repo.id, `
+    const steps = await this.runParameterized(repo.id, `
       MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
       RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
       ORDER BY r.step
@@ -1721,8 +1956,29 @@ export class LocalBackend {
     };
   }
 
+  // ─── Adapter-based query dispatch ──────────────────────────────
+
+  /**
+   * Execute a Cypher query against the correct backend for a given repo.
+   */
+  private async runQuery(repoId: string, cypher: string): Promise<any[]> {
+    return this.getAdapter(repoId).executeQuery(cypher);
+  }
+
+  /**
+   * Execute a parameterized Cypher query against the correct backend.
+   */
+  private async runParameterized(repoId: string, cypher: string, params: Record<string, unknown>): Promise<any[]> {
+    return this.getAdapter(repoId).executeParameterized(cypher, params);
+  }
+
   async disconnect(): Promise<void> {
-    await closeLbug(); // close all connections
+    // Close all adapters (Neptune adapters close HTTP; LbugQueryAdapter is a noop)
+    for (const [, adapter] of this.adapters) {
+      adapter.close().catch(() => {});
+    }
+    this.adapters.clear();
+    await closeLbug(); // close all LadybugDB connections
     // Note: we intentionally do NOT call disposeEmbedder() here.
     // ONNX Runtime's native cleanup segfaults on macOS and some Linux configs,
     // and importing the embedder module on Node v24+ crashes if onnxruntime
