@@ -70,6 +70,7 @@ program
   .option('--base-url <url>', 'LLM API base URL (default: OpenAI)')
   .option('--api-key <key>', 'LLM API key (saved to ~/.gitnexus/config.json)')
   .option('--concurrency <n>', 'Parallel LLM calls (default: 3)', '3')
+  .option('--language <lang>', 'Output language for wiki (e.g. zh-CN, ja, ko)')
   .option('--gist', 'Publish wiki as a public GitHub Gist after generation')
   .action(createLazyAction(() => import('./wiki.js'), 'wikiCommand'));
 
