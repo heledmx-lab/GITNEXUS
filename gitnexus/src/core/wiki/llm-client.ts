@@ -6,6 +6,7 @@
  *
  * Config priority: CLI flags > env vars > defaults
  */
+import { isLocalOnlyMode as getProcessLocalOnlyMode } from '../../config/security-mode.js';
 
 export type LLMProvider = 'openai' | 'openrouter' | 'azure' | 'custom' | 'cursor';
 
@@ -28,6 +29,20 @@ export interface LLMResponse {
   promptTokens?: number;
   completionTokens?: number;
 }
+
+export const isLocalOnlyMode = (): boolean => (
+  getProcessLocalOnlyMode()
+);
+
+export const isLoopbackUrl = (rawUrl: string | undefined): boolean => {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+  } catch {
+    return false;
+  }
+};
 
 /**
  * Resolve LLM configuration from env vars, saved config, and optional overrides.
