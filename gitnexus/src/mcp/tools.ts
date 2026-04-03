@@ -453,4 +453,20 @@ WHEN TO USE: Before group_sync or when agents should refresh indexes.`,
       required: ['name'],
     },
   },
+  {
+    name: 'group_discover',
+    description: `Auto-discover indexed repos in a directory and create a group with code-level dependency detection.
+
+WHEN TO USE: When a user wants to see a combined knowledge graph from a parent directory containing multiple indexed repos. Scans for .gitnexus/ in subdirectories, reads package manifests, builds package mappings, creates a group, and optionally runs sync.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        directory: { type: 'string', description: 'Parent directory containing repos' },
+        name: { type: 'string', description: 'Group name (default: workspace)' },
+        force: { type: 'boolean', description: 'Overwrite existing group' },
+        skipSync: { type: 'boolean', description: 'Skip running sync after creation' },
+      },
+      required: ['directory'],
+    },
+  },
 ];

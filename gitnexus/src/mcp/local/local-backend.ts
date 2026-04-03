@@ -2561,6 +2561,8 @@ export class LocalBackend {
         return this.groupQuery(params);
       case 'group_status':
         return this.groupStatus(params);
+      case 'group_discover':
+        return this.groupDiscover(params);
       default:
         throw new Error(`Unknown group tool: ${method}`);
     }
@@ -2586,6 +2588,11 @@ export class LocalBackend {
   private async groupStatus(params: Record<string, unknown>): Promise<unknown> {
     await this.refreshRepos();
     return this.getGroupService().groupStatus(params);
+  }
+
+  private async groupDiscover(params: Record<string, unknown>): Promise<unknown> {
+    await this.refreshRepos();
+    return this.getGroupService().groupDiscover(params);
   }
 
   /**
