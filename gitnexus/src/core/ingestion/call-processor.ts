@@ -22,6 +22,7 @@ import type { MethodInfo } from './method-types.js';
 import {
   countCallArguments,
   inferCallForm,
+  extractScopedQualifier,
   extractReceiverName,
   extractReceiverNode,
   extractMixedChain,
@@ -966,6 +967,29 @@ export const processCalls = async (
           receiverTypeName = receiverName;
         }
       }
+      // Scoped call qualifier resolution: for Rust Foo::bar(), C++ Ns::func(),
+      // extract the type qualifier from the scoped_identifier path and use it
+      // as a synthetic receiver type. This enables the existing D1-D4 receiver-type
+      // filtering to disambiguate calls like PeerRegistry::new() across the codebase.
+      if (callForm === 'free' && !receiverTypeName) {
+        const qualifier = extractScopedQualifier(nameNode);
+        if (qualifier) {
+          const typeResolved = ctx.resolve(qualifier, file.path);
+          if (
+            typeResolved &&
+            typeResolved.candidates.some(
+              (d) =>
+                d.type === 'Class' ||
+                d.type === 'Struct' ||
+                d.type === 'Enum' ||
+                d.type === 'Impl',
+            )
+          ) {
+            receiverTypeName = qualifier;
+          }
+        }
+      }
+
       // Hoist sourceId so it's available for ACCESSES edge emission during chain walk.
       const enclosingFuncId = findEnclosingFunction(callNode, file.path, ctx, provider);
       const sourceId = enclosingFuncId || generateId('File', file.path);
@@ -1021,11 +1045,16 @@ export const processCalls = async (
         ? { callNode, inferLiteralType: langConfig.inferLiteralType, typeEnv }
         : undefined;
 
+      // When a scoped qualifier resolved to a type (e.g. Rust PeerRegistry::new()),
+      // promote callForm to 'member' so receiver-type filtering (D1-D4) kicks in.
+      const effectiveCallForm =
+        receiverTypeName && callForm === 'free' ? 'member' : callForm;
+
       const resolved = resolveCallTarget(
         {
           calledName,
           argCount: countCallArguments(callNode),
-          callForm,
+          callForm: effectiveCallForm,
           receiverTypeName,
           receiverName,
         },
@@ -1369,14 +1398,20 @@ const resolveCallTarget = (
       // D2. Widen candidates: same-file tier may miss the parent's method when
       //     it lives in another file. Query the symbol table directly for all
       //     global methods with this name, then apply arity/kind filtering.
-      const methodPool =
-        filteredCandidates.length <= 1
-          ? filterCallableCandidates(
-              ctx.symbols.lookupFuzzy(call.calledName),
-              call.argCount,
-              call.callForm,
-            )
-          : filteredCandidates;
+      // Also widen when none of the current candidates are in the type's file —
+      // this handles scoped calls (Rust Foo::new(), C++ Ns::func()) where the
+      // same-file tier finds many unrelated matches (e.g. 80+ `new()` functions
+      // in a large main.rs) but none belong to the target type.
+      const needsWiden =
+        filteredCandidates.length <= 1 ||
+        !filteredCandidates.some((c) => typeFiles.has(c.filePath));
+      const methodPool = needsWiden
+        ? filterCallableCandidates(
+            ctx.symbols.lookupFuzzy(call.calledName),
+            call.argCount,
+            call.callForm,
+          )
+        : filteredCandidates;
 
       // D3. File-based: prefer candidates whose filePath matches the resolved type's file
       const fileFiltered = methodPool.filter((c) => typeFiles.has(c.filePath));
@@ -1978,6 +2013,32 @@ export const processCallsFromExtracted = async (
           if (walkedType) {
             effectiveCall = { ...effectiveCall, receiverTypeName: walkedType };
           }
+        }
+      }
+
+      // Step 2: Scoped qualifier resolution for Rust Foo::new(), C++ Ns::func().
+      // Workers pre-extract the qualifier; resolve it to a type and promote callForm.
+      if (
+        effectiveCall.scopedQualifier &&
+        effectiveCall.callForm === 'free' &&
+        !effectiveCall.receiverTypeName
+      ) {
+        const typeResolved = ctx.resolve(effectiveCall.scopedQualifier, effectiveCall.filePath);
+        if (
+          typeResolved &&
+          typeResolved.candidates.some(
+            (d) =>
+              d.type === 'Class' ||
+              d.type === 'Struct' ||
+              d.type === 'Enum' ||
+              d.type === 'Impl',
+          )
+        ) {
+          effectiveCall = {
+            ...effectiveCall,
+            receiverTypeName: effectiveCall.scopedQualifier,
+            callForm: 'member',
+          };
         }
       }
 
