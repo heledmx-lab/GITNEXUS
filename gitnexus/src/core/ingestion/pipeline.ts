@@ -948,7 +948,6 @@ async function runChunkedParseAndResolve(
             }
           }
         }
-        // Collect fetch() calls for Next.js route matching
         if (chunkWorkerData.fetchCalls?.length) {
           for (const _item of chunkWorkerData.fetchCalls) allFetchCalls.push(_item);
         }
