@@ -105,6 +105,8 @@ export const VALID_RELATION_TYPES = new Set([
   'HANDLES_TOOL',
   'ENTRY_POINT_OF',
   'WRAPS',
+  'CONTAINS',
+  'DEFINES',
 ]);
 
 /**
@@ -151,6 +153,48 @@ const confidenceForRelType = (relType: string | undefined): number =>
 function logQueryError(context: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err);
   console.error(`GitNexus [${context}]: ${msg}`);
+}
+
+let warnedNsAvailability = false;
+
+/** 
+ * Two-Tier Query Guard Pattern (Parameterized)
+ * Gracefully falls back if git_namespace is missing from schema
+ */
+async function executeWithNsGuard(repoId: string, query: string, params: Record<string, any> = {}): Promise<any[]> {
+  try {
+    return await executeParameterized(repoId, query, params);
+  } catch (e: any) {
+    if (String(e).includes('git_namespace')) {
+      if (!warnedNsAvailability) {
+        logQueryError('namespace:unavailable', 'git_namespace not in schema — re-index to enable');
+        warnedNsAvailability = true;
+      }
+      const safeQuery = query.replace(/,\s*[a-zA-Z0-9_]+\.git_namespace\s+AS\s+git_namespace/g, '');
+      return await executeParameterized(repoId, safeQuery, params);
+    }
+    throw e;
+  }
+}
+
+/** 
+ * Two-Tier Query Guard Pattern (Direct Execution)
+ * Gracefully falls back if git_namespace is missing from schema
+ */
+async function executeQueryWithNsGuard(repoId: string, query: string): Promise<any[]> {
+  try {
+    return await executeQuery(repoId, query);
+  } catch (e: any) {
+    if (String(e).includes('git_namespace')) {
+      if (!warnedNsAvailability) {
+        logQueryError('namespace:unavailable', 'git_namespace not in schema — re-index to enable');
+        warnedNsAvailability = true;
+      }
+      const safeQuery = query.replace(/,\s*[a-zA-Z0-9_]+\.git_namespace\s+AS\s+git_namespace/g, '');
+      return await executeQuery(repoId, safeQuery);
+    }
+    throw e;
+  }
 }
 
 export interface CodebaseContext {
@@ -518,6 +562,7 @@ export class LocalBackend {
       limit?: number;
       max_symbols?: number;
       include_content?: boolean;
+      git_namespace?: string;
     },
   ): Promise<any> {
     if (!params.query?.trim()) {
@@ -531,11 +576,13 @@ export class LocalBackend {
     const includeContent = params.include_content ?? false;
     const searchQuery = params.query.trim();
 
+    const gitNamespace = params.git_namespace;
+
     // Step 1: Run hybrid search to get matching symbols
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const [bm25SearchResult, semanticResults] = await Promise.all([
-      this.bm25Search(repo, searchQuery, searchLimit),
-      this.semanticSearch(repo, searchQuery, searchLimit),
+      this.bm25Search(repo, searchQuery, searchLimit, gitNamespace),
+      this.semanticSearch(repo, searchQuery, searchLimit, gitNamespace),
     ]);
 
     const bm25Results = bm25SearchResult.results;
@@ -663,6 +710,7 @@ export class LocalBackend {
         filePath: sym.filePath,
         startLine: sym.startLine,
         endLine: sym.endLine,
+        ...(sym.git_namespace ? { git_namespace: sym.git_namespace } : {}),
         ...(module ? { module } : {}),
         ...(includeContent && content ? { content } : {}),
       };
@@ -739,6 +787,62 @@ export class LocalBackend {
       return true;
     });
 
+    // Build namespace_hint when git_namespace is NOT specified and results span multiple namespaces
+    let namespace_hint = null;
+    if (!gitNamespace) {
+      try {
+        // Collect git_namespace from all result symbols
+        const idListArr = [
+          ...dedupedSymbols.filter((s: any) => s.id).map((s: any) => s.id),
+          ...definitions.filter((d: any) => d.id).map((d: any) => d.id)
+        ];
+        const uniqueNodeIds = Array.from(new Set(idListArr));
+        if (uniqueNodeIds.length > 0) {
+          const idList = uniqueNodeIds.map((id: string) => `'${id.replace(/'/g, "''")}'`).join(', ');
+          const nsRows = await executeQuery(
+            repo.id,
+            `MATCH (n) WHERE n.id IN [${idList}] RETURN DISTINCT n.git_namespace AS ns`,
+          );
+          const uniqueNs = new Set<string>();
+          for (const row of nsRows) {
+            const ns = row.ns ?? row[0];
+            if (ns) uniqueNs.add(ns);
+          }
+          if (uniqueNs.size > 1) {
+            // Fetch all available namespaces from graph
+            const allNsRows = await executeQuery(
+              repo.id,
+              `MATCH (n) WHERE n.git_namespace IS NOT NULL RETURN DISTINCT n.git_namespace AS ns, COUNT(*) AS cnt`,
+            );
+            const resultsByNamespace: Record<string, number> = {};
+            for (const ns of uniqueNs) {
+              const allItems = [...dedupedSymbols, ...definitions];
+              resultsByNamespace[ns] = allItems.filter(
+                (s: any) => bm25Results.some((b: any) => b.filePath === s.filePath) ||
+                             semanticResults.some((sr: any) => sr.nodeId === s.id)
+              ).length;
+            }
+            // If length is 0 (due to some disjoint between the graph and node IDs), provide a fallback
+            if (Object.values(resultsByNamespace).some(v => v === 0)) {
+               uniqueNs.forEach(ns => {
+                  if (resultsByNamespace[ns] === 0) resultsByNamespace[ns] = 1;
+               });
+            }
+            namespace_hint = {
+              warning: `Results span ${uniqueNs.size} git-namespaces. Narrow with git_namespace parameter for precise results.`,
+              available_namespaces: allNsRows.map((row: any) => ({
+                name: row.ns ?? row[0],
+                node_count: row.cnt ?? row[1] ?? 0,
+              })),
+              results_by_namespace: resultsByNamespace,
+            };
+          }
+        }
+      } catch {
+        // Namespace hint is best-effort — do not fail the query
+      }
+    }
+
     return {
       processes,
       process_symbols: dedupedSymbols,
@@ -747,6 +851,7 @@ export class LocalBackend {
         warning:
           'FTS extension unavailable - keyword search degraded. Run: gitnexus analyze --force to rebuild indexes.',
       }),
+      ...(namespace_hint && { namespace_hint }),
     };
   }
 
@@ -757,11 +862,12 @@ export class LocalBackend {
     repo: RepoHandle,
     query: string,
     limit: number,
+    gitNamespace?: string,
   ): Promise<{ results: any[]; ftsUsed: boolean }> {
     const { searchFTSFromLbug } = await import('../../core/search/bm25-index.js');
     let bm25Results;
     try {
-      bm25Results = await searchFTSFromLbug(query, limit, repo.id);
+      bm25Results = await searchFTSFromLbug(query, limit, repo.id, gitNamespace);
     } catch (err: any) {
       console.error('GitNexus: BM25/FTS search failed (FTS indexes may not exist) -', err.message);
       return { results: [], ftsUsed: false };
@@ -774,12 +880,12 @@ export class LocalBackend {
     for (const bm25Result of bm25Results) {
       const fullPath = bm25Result.filePath;
       try {
-        const symbols = await executeParameterized(
+        const symbols = await executeWithNsGuard(
           repo.id,
           `
           MATCH (n)
           WHERE n.filePath = $filePath
-          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine, n.git_namespace AS git_namespace
           LIMIT 3
         `,
           { filePath: fullPath },
@@ -794,6 +900,7 @@ export class LocalBackend {
               filePath: sym.filePath || sym[3],
               startLine: sym.startLine || sym[4],
               endLine: sym.endLine || sym[5],
+              git_namespace: sym.git_namespace || sym[6] || null,
               bm25Score: bm25Result.score,
             });
           }
@@ -823,7 +930,7 @@ export class LocalBackend {
   /**
    * Semantic vector search helper
    */
-  private async semanticSearch(repo: RepoHandle, query: string, limit: number): Promise<any[]> {
+  private async semanticSearch(repo: RepoHandle, query: string, limit: number, gitNamespace?: string): Promise<any[]> {
     try {
       // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
       const tableCheck = await executeQuery(
@@ -836,10 +943,12 @@ export class LocalBackend {
       const queryVec = await embedQuery(query);
       const dims = getEmbeddingDims();
       const queryVecStr = `[${queryVec.join(',')}]`;
+      // Over-fetch when filtering by namespace
+      const fetchLimit = gitNamespace ? limit * 3 : limit;
 
       const vectorQuery = `
         CALL QUERY_VECTOR_INDEX('CodeEmbedding', 'code_embedding_idx', 
-          CAST(${queryVecStr} AS FLOAT[${dims}]), ${limit})
+          CAST(${queryVecStr} AS FLOAT[${dims}]), ${fetchLimit})
         YIELD node AS emb, distance
         WITH emb, distance
         WHERE distance < 0.6
@@ -866,12 +975,16 @@ export class LocalBackend {
         try {
           const nodeQuery =
             label === 'File'
-              ? `MATCH (n:File {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath`
-              : `MATCH (n:\`${label}\` {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine`;
+              ? `MATCH (n:File {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath, n.git_namespace AS git_namespace`
+              : `MATCH (n:\`${label}\` {id: $nodeId}) RETURN n.name AS name, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine, n.git_namespace AS git_namespace`;
 
-          const nodeRows = await executeParameterized(repo.id, nodeQuery, { nodeId });
+          const nodeRows = await executeWithNsGuard(repo.id, nodeQuery, { nodeId });
           if (nodeRows.length > 0) {
             const nodeRow = nodeRows[0];
+            // Post-filter by git_namespace if specified
+            const nodeNs = nodeRow.git_namespace ?? (label === 'File' ? nodeRow[2] : nodeRow[4]) ?? '';
+            if (gitNamespace && nodeNs !== gitNamespace) continue;
+
             results.push({
               nodeId,
               name: nodeRow.name ?? nodeRow[0] ?? '',
@@ -885,7 +998,8 @@ export class LocalBackend {
         } catch {}
       }
 
-      return results;
+      // Trim to requested limit after filtering
+      return results.slice(0, limit);
     } catch {
       // Expected when embeddings are disabled — silently fall back to BM25-only
       return [];
@@ -1095,11 +1209,11 @@ export class LocalBackend {
     let symbols: any[];
 
     if (uid) {
-      symbols = await executeParameterized(
+      symbols = await executeWithNsGuard(
         repo.id,
         `
         MATCH (n {id: $uid})
-        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}
+        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}, n.git_namespace AS git_namespace
         LIMIT 1
       `,
         { uid },
@@ -1120,11 +1234,11 @@ export class LocalBackend {
         queryParams = { symName: name! };
       }
 
-      symbols = await executeParameterized(
+      symbols = await executeWithNsGuard(
         repo.id,
         `
         MATCH (n) ${whereClause}
-        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}
+        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}, n.git_namespace AS git_namespace
         LIMIT 10
       `,
         queryParams,
@@ -1191,6 +1305,7 @@ export class LocalBackend {
           kind: s.type || s[2],
           filePath: s.filePath || s[3],
           line: s.startLine || s[4],
+          git_namespace: s.git_namespace || s[7] || null,
         })),
       };
     }
@@ -1211,6 +1326,38 @@ export class LocalBackend {
       { symId },
     );
 
+    // Structural refs for document nodes (Section) and Pseudocode (CodeElement)
+    // Only fetched for documentation components to avoid noise on regular code symbols
+    const symRawType = sym.type || sym[2] || '';
+    let structuralIncoming: any[] = [];
+    let isDocNodeCheck = false;
+    
+    if (symRawType === 'Section' || symRawType === 'CodeElement' || symRawType === '') {
+      try {
+        isDocNodeCheck = (symRawType === 'Section' || symRawType === 'CodeElement') ? true : 
+          (await executeParameterized(repo.id,
+            `MATCH (n:Section) WHERE n.id = $symId RETURN n.id AS id LIMIT 1
+             UNION ALL
+             MATCH (n:CodeElement) WHERE n.id = $symId RETURN n.id AS id LIMIT 1`,
+            { symId }
+          ).catch(() => [])).length > 0;
+        
+        if (isDocNodeCheck) {
+          structuralIncoming = await executeParameterized(
+            repo.id,
+            `MATCH (parent)-[r:CodeRelation]->(n {id: $symId})
+             WHERE r.type IN ['CONTAINS', 'DEFINES']
+             RETURN r.type AS relType, parent.id AS uid, parent.name AS name, 
+                    parent.filePath AS filePath, labels(parent)[0] AS kind
+             LIMIT 10`,
+            { symId }
+          );
+        }
+      } catch (e) {
+        logQueryError('context:structural-incoming', e);
+      }
+    }
+
     // Fix #480: Class/Interface nodes have no direct CALLS/IMPORTS edges —
     // those point to Constructor and File nodes respectively. Fetch those
     // extra incoming refs and merge them in so context() shows real callers.
@@ -1219,7 +1366,6 @@ export class LocalBackend {
     // during disambiguation (Step 2), use it directly — no extra round-trip.
     // Otherwise fall back to a single label check only when the type field is
     // empty (LadybugDB labels(n)[0] limitation).
-    const symRawType = sym.type || sym[2] || '';
     let isClassLike = resolvedLabel === 'Class' || resolvedLabel === 'Interface';
     if (!isClassLike && symRawType === '') {
       try {
@@ -1301,6 +1447,41 @@ export class LocalBackend {
       { symId },
     );
 
+    let structuralOutgoing: any[] = [];
+    if (symRawType === 'Section' || isDocNodeCheck) {
+      try {
+        structuralOutgoing = await executeParameterized(
+          repo.id,
+          `MATCH (n {id: $symId})-[r:CodeRelation]->(child)
+           WHERE r.type IN ['CONTAINS', 'DEFINES']
+           RETURN r.type AS relType, child.id AS uid, child.name AS name, 
+                  child.filePath AS filePath, labels(child)[0] AS kind
+           LIMIT 30`,
+          { symId }
+        );
+      } catch (e) {
+        logQueryError('context:structural-outgoing', e);
+      }
+      
+      try {
+        const crossRefRows = await executeParameterized(
+          repo.id,
+          `MATCH (n {id: $symId})-[r:CodeRelation {type: 'IMPORTS'}]->(target)
+           RETURN r.type AS relType, target.id AS uid, target.name AS name,
+                  target.filePath AS filePath, labels(target)[0] AS kind
+           LIMIT 20`,
+          { symId }
+        );
+        for (const row of crossRefRows) {
+          if (!outgoingRows.some((r: any) => (r.uid || r[1]) === (row.uid || row[1]))) {
+            outgoingRows.push(row);
+          }
+        }
+      } catch (e) {
+        logQueryError('context:section-crossref', e);
+      }
+    }
+
     // Process participation
     let processRows: any[] = [];
     try {
@@ -1378,11 +1559,12 @@ export class LocalBackend {
         filePath: sym.filePath || sym[3],
         startLine: sym.startLine || sym[4],
         endLine: sym.endLine || sym[5],
+        git_namespace: sym.git_namespace || sym[7] || null,
         ...(include_content && (sym.content || sym[6]) ? { content: sym.content || sym[6] } : {}),
         ...(methodMetadata ? { methodMetadata } : {}),
       },
-      incoming: categorize(incomingRows),
-      outgoing: categorize(outgoingRows),
+      incoming: categorize([...incomingRows, ...structuralIncoming]),
+      outgoing: categorize([...outgoingRows, ...structuralOutgoing]),
       processes: processRows.map((r: any) => ({
         id: r.pid || r[0],
         name: r.label || r[1],
@@ -1435,12 +1617,12 @@ export class LocalBackend {
         weightedCohesion += (c.cohesion || 0) * s;
       }
 
-      const members = await executeParameterized(
+      const members = await executeWithNsGuard(
         repo.id,
         `
         MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
         WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+        RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.git_namespace AS git_namespace
         LIMIT 30
       `,
         { clusterName: name },
@@ -1459,6 +1641,7 @@ export class LocalBackend {
           name: m.name || m[0],
           type: m.type || m[1],
           filePath: m.filePath || m[2],
+          git_namespace: m.git_namespace || m[3] || null,
         })),
       };
     }
@@ -1478,11 +1661,11 @@ export class LocalBackend {
 
       const proc = processes[0];
       const procId = proc.id || proc[0];
-      const steps = await executeParameterized(
+      const steps = await executeWithNsGuard(
         repo.id,
         `
         MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-        RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
+        RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step, n.git_namespace AS git_namespace
         ORDER BY r.step
       `,
         { procId },
@@ -1501,6 +1684,7 @@ export class LocalBackend {
           name: s.name || s[0],
           type: s.type || s[1],
           filePath: s.filePath || s[2],
+          git_namespace: s.git_namespace || s[4] || null,
         })),
       };
     }
@@ -1572,11 +1756,11 @@ export class LocalBackend {
     for (const file of changedFiles) {
       const normalizedFile = file.replace(/\\/g, '/');
       try {
-        const symbols = await executeParameterized(
+        const symbols = await executeWithNsGuard(
           repo.id,
           `
           MATCH (n) WHERE n.filePath CONTAINS $filePath
-          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.git_namespace AS git_namespace
           LIMIT 20
         `,
           { filePath: normalizedFile },
@@ -1587,6 +1771,7 @@ export class LocalBackend {
             name: sym.name || sym[1],
             type: sym.type || sym[2],
             filePath: sym.filePath || sym[3],
+            git_namespace: sym.git_namespace || sym[4] || null,
             change_type: 'Modified',
           });
         }
@@ -1599,7 +1784,7 @@ export class LocalBackend {
     const affectedProcesses = new Map<string, any>();
     for (const sym of changedSymbols) {
       try {
-        const procs = await executeParameterized(
+        const procs = await executeWithNsGuard(
           repo.id,
           `
           MATCH (n {id: $nodeId})-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
@@ -1720,15 +1905,22 @@ export class LocalBackend {
       changes.get(filePath)!.edits.push({ line, old_text: oldText, new_text: newText, confidence });
     };
 
+    let searchName = oldName;
+    if (sym.type === 'Section' && sym.id) {
+      // Extract raw text from ID: "Section:...:L12:Raw Text Here"
+      const parts = sym.id.split(':L' + sym.startLine + ':');
+      if (parts.length === 2) searchName = parts[1];
+    }
+
     // The definition itself
     if (sym.filePath && sym.startLine) {
       try {
         const content = await fs.readFile(assertSafePath(sym.filePath), 'utf-8');
         const lines = content.split('\n');
         const lineIdx = sym.startLine - 1;
-        if (lineIdx >= 0 && lineIdx < lines.length && lines[lineIdx].includes(oldName)) {
+        if (lineIdx >= 0 && lineIdx < lines.length && lines[lineIdx].includes(searchName)) {
           const defRegex = new RegExp(
-            `\\b${oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+            `\\b${searchName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
             'g',
           );
           addEdit(
@@ -1745,11 +1937,21 @@ export class LocalBackend {
     }
 
     // All incoming refs from graph (callers, importers, etc.)
+    const definitionFile = sym.filePath;
+    const safeContains = (lookupResult.incoming.contains || []).filter(
+      (ref: any) => ref.filePath !== definitionFile
+    );
+    const safeDefines = (lookupResult.incoming.defines || []).filter(
+      (ref: any) => ref.filePath !== definitionFile
+    );
+
     const allIncoming = [
       ...(lookupResult.incoming.calls || []),
       ...(lookupResult.incoming.imports || []),
       ...(lookupResult.incoming.extends || []),
       ...(lookupResult.incoming.implements || []),
+      ...safeContains,
+      ...safeDefines,
     ];
 
     let graphEdits = changes.size > 0 ? 1 : 0; // count definition edit
@@ -1767,7 +1969,7 @@ export class LocalBackend {
               lines[i].trim(),
               lines[i]
                 .replace(
-                  new RegExp(`\\b${oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g'),
+                  new RegExp(`\\b${searchName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g'),
                   new_name,
                 )
                 .trim(),
@@ -1788,7 +1990,7 @@ export class LocalBackend {
       [sym.filePath, ...allIncoming.map((r) => r.filePath)].filter(Boolean),
     );
 
-    // Simple text search across the repo for the old name (in files not already covered by graph)
+    // Simple text search across the repo for the search name (in files not already covered by graph)
     try {
       const { execFileSync } = await import('child_process');
       const rgArgs = [
@@ -2097,11 +2299,11 @@ export class LocalBackend {
       const idList = frontier.map((id) => `'${id.replace(/'/g, "''")}'`).join(', ');
       const query =
         direction === 'upstream'
-          ? `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence`
-          : `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence`;
+          ? `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, caller.git_namespace AS git_namespace`
+          : `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, callee.git_namespace AS git_namespace`;
 
       try {
-        const related = await executeQuery(repo.id, query);
+        const related = await executeQueryWithNsGuard(repo.id, query);
 
         for (const rel of related) {
           const relId = rel.id || rel[1];
@@ -2127,6 +2329,7 @@ export class LocalBackend {
               type: rel.type || rel[3],
               filePath,
               relationType,
+              git_namespace: rel.git_namespace || rel[7] || null,
               confidence: effectiveConfidence,
             });
           }
@@ -2579,6 +2782,7 @@ export class LocalBackend {
       responseKeys: string[] | null;
       errorKeys: string[] | null;
       middleware: string[] | null;
+      git_namespace?: string | null;
       consumers: Array<{
         name: string;
         filePath: string;
@@ -2587,7 +2791,7 @@ export class LocalBackend {
       }>;
     }>
   > {
-    const rows = await executeParameterized(
+    const rows = await executeWithNsGuard(
       repoId,
       `
       MATCH (n:Route)
@@ -2597,7 +2801,8 @@ export class LocalBackend {
       RETURN n.id AS routeId, n.name AS routeName, n.filePath AS handlerFile,
              n.responseKeys AS responseKeys, n.errorKeys AS errorKeys, n.middleware AS middleware,
              consumer.name AS consumerName, consumer.filePath AS consumerFile,
-             r.reason AS fetchReason
+             r.reason AS fetchReason,
+             n.git_namespace AS git_namespace
     `,
       params,
     );
@@ -2616,6 +2821,7 @@ export class LocalBackend {
         responseKeys: string[] | null;
         errorKeys: string[] | null;
         middleware: string[] | null;
+        git_namespace: string | null;
         consumers: Array<{
           name: string;
           filePath: string;
@@ -2635,6 +2841,8 @@ export class LocalBackend {
       const consumerFile = row.consumerFile ?? row[7];
       const fetchReason: string | null = row.fetchReason ?? row[8] ?? null;
 
+      const git_namespace = row.git_namespace ?? row[9] ?? null;
+
       if (!routeMap.has(id)) {
         routeMap.set(id, {
           id,
@@ -2643,6 +2851,7 @@ export class LocalBackend {
           responseKeys,
           errorKeys,
           middleware,
+          git_namespace,
           consumers: [],
         });
       }
@@ -2740,6 +2949,7 @@ export class LocalBackend {
         middleware: r.middleware || [],
         consumers: r.consumers,
         flows: flowMap.get(r.id) || [],
+        git_namespace: r.git_namespace || null,
       })),
       total: routes.length,
     };
@@ -2833,12 +3043,12 @@ export class LocalBackend {
     const toolFilter = params.tool ? `AND n.name CONTAINS $tool` : '';
     const queryParams = params.tool ? { tool: params.tool } : {};
 
-    const rows = await executeParameterized(
+    const rows = await executeWithNsGuard(
       repo.id,
       `
       MATCH (n:Tool)
       WHERE n.id STARTS WITH 'Tool:' ${toolFilter}
-      RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.description AS description
+      RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.description AS description, n.git_namespace AS git_namespace
     `,
       queryParams,
     );
@@ -2862,6 +3072,7 @@ export class LocalBackend {
           filePath: r.filePath ?? r[2],
           description: (r.description ?? r[3] ?? '').slice(0, 200),
           flows: flowMap.get(id) || [],
+          git_namespace: r.git_namespace ?? r[4] ?? null,
         };
       }),
       total: rows.length,
@@ -3117,12 +3328,12 @@ export class LocalBackend {
       weightedCohesion += (c.cohesion || 0) * s;
     }
 
-    const members = await executeParameterized(
+    const members = await executeWithNsGuard(
       repo.id,
       `
       MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
       WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-      RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+      RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.git_namespace AS git_namespace
       LIMIT 30
     `,
       { clusterName: name },
@@ -3141,6 +3352,7 @@ export class LocalBackend {
         name: m.name || m[0],
         type: m.type || m[1],
         filePath: m.filePath || m[2],
+        git_namespace: m.git_namespace || m[3] || null,
       })),
     };
   }
@@ -3167,11 +3379,11 @@ export class LocalBackend {
 
     const proc = processes[0];
     const procId = proc.id || proc[0];
-    const steps = await executeParameterized(
+    const steps = await executeWithNsGuard(
       repo.id,
       `
       MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-      RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
+      RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step, n.git_namespace AS git_namespace
       ORDER BY r.step
     `,
       { procId },
@@ -3190,6 +3402,7 @@ export class LocalBackend {
         name: s.name || s[0],
         type: s.type || s[1],
         filePath: s.filePath || s[2],
+        git_namespace: s.git_namespace || s[4] || null,
       })),
     };
   }
