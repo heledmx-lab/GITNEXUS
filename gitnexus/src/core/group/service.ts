@@ -28,17 +28,6 @@ export interface GroupRepoHandle {
 
 export interface GroupToolPort {
   resolveRepo(repoParam?: string): Promise<GroupRepoHandle>;
-  impact(
-    repo: GroupRepoHandle,
-    params: {
-      target: string;
-      direction: 'upstream' | 'downstream';
-      maxDepth?: number;
-      relationTypes?: string[];
-      includeTests?: boolean;
-      minConfidence?: number;
-    },
-  ): Promise<unknown>;
   query(
     repo: GroupRepoHandle,
     params: {
@@ -50,17 +39,6 @@ export interface GroupToolPort {
       include_content?: boolean;
     },
   ): Promise<unknown>;
-  impactByUid(
-    repoId: string,
-    uid: string,
-    direction: string,
-    opts: {
-      maxDepth: number;
-      relationTypes: string[];
-      minConfidence: number;
-      includeTests: boolean;
-    },
-  ): Promise<unknown | null>;
 }
 
 function repoInSubgroup(repoPath: string, subgroup?: string): boolean {
