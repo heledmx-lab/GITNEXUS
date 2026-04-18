@@ -147,6 +147,19 @@ interface AppState {
   switchRepo: (repoName: string) => Promise<void>;
   setCurrentRepo: (repoName: string) => void;
 
+  // Group mode (multi-repo combined graph)
+  groupMode: boolean;
+  setGroupMode: (mode: boolean) => void;
+  activeGroup: string | null;
+  setActiveGroup: (name: string | null) => void;
+  connectToGroup: (groupName: string) => Promise<void>;
+  highlightedRepos: Set<string>;
+  setHighlightedRepos: (repos: Set<string>) => void;
+  // Center-page picker shown when the mode-toggle button needs user input
+  // ('group' = choose a group to switch to, 'single' = choose a repo, null = closed)
+  modePickerOpen: 'group' | 'single' | null;
+  setModePickerOpen: (v: 'group' | 'single' | null) => void;
+
   // Worker API (shared across app)
   runQuery: (cypher: string) => Promise<any[]>;
   isDatabaseReady: () => Promise<boolean>;
@@ -318,6 +331,12 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // Multi-repo switching
   const [serverBaseUrl, setServerBaseUrl] = useState<string | null>(null);
   const [availableRepos, setAvailableRepos] = useState<BackendRepo[]>([]);
+
+  // Group mode (multi-repo combined graph)
+  const [groupMode, setGroupMode] = useState(false);
+  const [activeGroup, setActiveGroup] = useState<string | null>(null);
+  const [highlightedRepos, setHighlightedRepos] = useState<Set<string>>(new Set());
+  const [modePickerOpen, setModePickerOpen] = useState<'group' | 'single' | null>(null);
 
   // Embedding state
   const [embeddingStatus, setEmbeddingStatus] = useState<EmbeddingStatus>('idle');
@@ -1038,6 +1057,11 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setViewMode('loading');
       setIsAgentReady(false);
 
+      // Exit group mode if we were in it — without this the header badge and
+      // highlight state stay stale after switching to a single repo.
+      setGroupMode(false);
+      setActiveGroup(null);
+
       // Clear stale graph state from previous repo (highlights, selections, blast radius)
       // Without this, sigma reducers dim ALL nodes/edges because old node IDs don't match
       setHighlightedNodeIds(new Set());
@@ -1097,6 +1121,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           'server-project';
         setProjectName(pName);
         repoRef.current = pName;
+        sessionStorage.setItem('gn.lastSingleRepo', pName);
 
         connectedRepo = result.repoInfo;
         pNameStr = pName;
@@ -1126,6 +1151,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         // Persist the selected project in the URL so a refresh re-opens it
         const urlObj = new URL(window.location.href);
         urlObj.searchParams.set('project', pNameStr);
+        urlObj.searchParams.delete('group');
         window.history.replaceState(null, '', urlObj.toString());
       }
 
@@ -1157,6 +1183,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setViewMode,
       setProjectName,
       setGraph,
+      setGroupMode,
+      setActiveGroup,
       initializeAgent,
       startEmbeddingsWithFallback,
       setHighlightedNodeIds,
@@ -1169,6 +1197,96 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setCodePanelOpen,
       setCodeReferenceFocus,
       setChatMessages,
+    ],
+  );
+
+  const connectToGroup = useCallback(
+    async (groupName: string) => {
+      setProgress({
+        phase: 'extracting',
+        percent: 10,
+        message: `Loading group "${groupName}"...`,
+      });
+      setViewMode('loading');
+
+      // Clear stale state
+      setHighlightedNodeIds(new Set());
+      clearAIToolHighlights();
+      clearAICitationHighlights();
+      clearBlastRadius();
+      setSelectedNode(null);
+      setQueryResult(null);
+      setCodeReferences([]);
+      setCodePanelOpen(false);
+      setCodeReferenceFocus(null);
+
+      try {
+        const { fetchGroupGraph } = await import('../services/backend-client');
+        const result = await fetchGroupGraph(groupName);
+
+        setProgress({ phase: 'structure', percent: 60, message: 'Building combined graph...' });
+
+        const { createKnowledgeGraph } = await import('../core/graph/graph');
+        const newGraph = createKnowledgeGraph();
+
+        for (const node of result.nodes) {
+          newGraph.addNode(node);
+        }
+        for (const rel of result.relationships) {
+          newGraph.addRelationship(rel);
+        }
+
+        setGraph(newGraph);
+        setGroupMode(true);
+        setActiveGroup(groupName);
+        setProjectName(groupName);
+        sessionStorage.setItem('gn.lastGroup', groupName);
+
+        // Persist the group in the URL so refresh/share restores the view.
+        const urlObj = new URL(window.location.href);
+        urlObj.searchParams.set('group', groupName);
+        urlObj.searchParams.delete('project');
+        window.history.replaceState(null, '', urlObj.toString());
+
+        // Populate highlightedRepos with all repos (all visible by default)
+        const repoNames = new Set<string>();
+        for (const node of result.nodes) {
+          const repo = (node.properties as Record<string, unknown>)._repo as string | undefined;
+          if (repo) repoNames.add(repo);
+        }
+        setHighlightedRepos(repoNames);
+
+        setProgress(null);
+        setViewMode('exploring');
+      } catch (err) {
+        setProgress({
+          phase: 'error',
+          percent: 0,
+          message: 'Failed to load group',
+          detail: err instanceof Error ? err.message : 'Unknown error',
+        });
+        setTimeout(() => {
+          setViewMode('exploring');
+          setProgress(null);
+        }, 3000);
+      }
+    },
+    [
+      setProgress,
+      setViewMode,
+      setProjectName,
+      setGraph,
+      setHighlightedNodeIds,
+      clearAIToolHighlights,
+      clearAICitationHighlights,
+      clearBlastRadius,
+      setSelectedNode,
+      setQueryResult,
+      setCodeReferences,
+      setCodePanelOpen,
+      setCodeReferenceFocus,
+      setGroupMode,
+      setActiveGroup,
     ],
   );
 
@@ -1256,6 +1374,16 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setAvailableRepos,
     switchRepo,
     setCurrentRepo,
+    // Group mode
+    groupMode,
+    setGroupMode,
+    activeGroup,
+    setActiveGroup,
+    connectToGroup,
+    highlightedRepos,
+    setHighlightedRepos,
+    modePickerOpen,
+    setModePickerOpen,
     runQuery,
     isDatabaseReady,
     // Embedding state and methods

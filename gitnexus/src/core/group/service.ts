@@ -3,10 +3,19 @@
  * DB access is injected via GroupToolPort so this module stays free of LocalBackend private API.
  */
 
+import * as fsp from 'node:fs/promises';
+import * as path from 'node:path';
 import { checkStaleness } from '../git-staleness.js';
 import { loadGroupConfig } from './config-parser.js';
-import { getDefaultGitnexusDir, getGroupDir, listGroups, readContractRegistry } from './storage.js';
+import {
+  createGroupDir,
+  getDefaultGitnexusDir,
+  getGroupDir,
+  listGroups,
+  readContractRegistry,
+} from './storage.js';
 import { syncGroup } from './sync.js';
+import { readNpmManifest } from './extractors/manifest-reader.js';
 
 export interface GroupRepoHandle {
   id: string;
@@ -19,17 +28,6 @@ export interface GroupRepoHandle {
 
 export interface GroupToolPort {
   resolveRepo(repoParam?: string): Promise<GroupRepoHandle>;
-  impact(
-    repo: GroupRepoHandle,
-    params: {
-      target: string;
-      direction: 'upstream' | 'downstream';
-      maxDepth?: number;
-      relationTypes?: string[];
-      includeTests?: boolean;
-      minConfidence?: number;
-    },
-  ): Promise<unknown>;
   query(
     repo: GroupRepoHandle,
     params: {
@@ -41,17 +39,6 @@ export interface GroupToolPort {
       include_content?: boolean;
     },
   ): Promise<unknown>;
-  impactByUid(
-    repoId: string,
-    uid: string,
-    direction: string,
-    opts: {
-      maxDepth: number;
-      relationTypes: string[];
-      minConfidence: number;
-      includeTests: boolean;
-    },
-  ): Promise<unknown | null>;
 }
 
 function repoInSubgroup(repoPath: string, subgroup?: string): boolean {
@@ -184,13 +171,10 @@ export class GroupService {
       }
     > = {};
 
-    const fsp = await import('node:fs/promises');
-    const pathMod = await import('node:path');
-
     for (const [repoPath, registryName] of Object.entries(config.repos)) {
       try {
         const repoObj = await this.port.resolveRepo(registryName);
-        const metaPath = pathMod.join(repoObj.storagePath, 'meta.json');
+        const metaPath = path.join(repoObj.storagePath, 'meta.json');
         const metaRaw = await fsp.readFile(metaPath, 'utf-8').catch(() => '{}');
         const meta = JSON.parse(metaRaw) as { lastCommit?: string; indexedAt?: string };
 
@@ -218,6 +202,352 @@ export class GroupService {
       lastSync: registry?.generatedAt || null,
       missingRepos: registry?.missingRepos || [],
       repos: repoStatuses,
+    };
+  }
+
+  /**
+   * Traverse the cross-repo knowledge graph for a symbol.
+   * Returns the symbol's local context plus all cross-repo connections via CrossLinks.
+   */
+  async groupGraph(params: Record<string, unknown>): Promise<unknown> {
+    const name = String(params.name ?? '').trim();
+    const symbol = String(params.symbol ?? '').trim();
+    const repoParam = typeof params.repo === 'string' ? params.repo.trim() : undefined;
+    const depth = typeof params.depth === 'number' ? Math.min(params.depth, 2) : 1;
+    const direction =
+      typeof params.direction === 'string' ? params.direction : 'both';
+
+    if (!name || !symbol) return { error: 'name and symbol are required' };
+
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+    const config = await loadGroupConfig(groupDir);
+    const registry = await readContractRegistry(groupDir);
+
+    if (!registry) {
+      return { error: `No contracts.json for group "${name}". Run group_sync first.` };
+    }
+
+    // Find the symbol in a repo
+    let sourceRepo: GroupRepoHandle | null = null;
+    let localContext: unknown = null;
+
+    if (repoParam) {
+      // User specified which repo
+      try {
+        sourceRepo = await this.port.resolveRepo(repoParam);
+        localContext = await this.port.query(sourceRepo, {
+          query: symbol,
+          limit: 5,
+          max_symbols: 10,
+          include_content: false,
+        });
+      } catch {
+        return { error: `Cannot resolve repo: ${repoParam}` };
+      }
+    } else {
+      // Search all repos in the group for the symbol
+      for (const [, registryName] of Object.entries(config.repos)) {
+        try {
+          const repo = await this.port.resolveRepo(registryName);
+          const result = await this.port.query(repo, {
+            query: symbol,
+            limit: 3,
+            max_symbols: 5,
+            include_content: false,
+          });
+          const processes = (result as { processes?: unknown[] }).processes || [];
+          if (processes.length > 0) {
+            sourceRepo = repo;
+            localContext = result;
+            break;
+          }
+        } catch {
+          // Skip inaccessible repos
+        }
+      }
+    }
+
+    if (!sourceRepo) {
+      return { error: `Symbol "${symbol}" not found in any repo in group "${name}"` };
+    }
+
+    // Find cross-repo connections via CrossLinks
+    const crossConnections: Array<{
+      direction: 'outgoing' | 'incoming';
+      link: typeof registry.crossLinks[0];
+      remoteRepo: string;
+      remoteContext: unknown;
+    }> = [];
+
+    const visited = new Set<string>([sourceRepo.name]);
+
+    const findConnections = async (
+      repoName: string,
+      currentDepth: number,
+    ): Promise<void> => {
+      if (currentDepth > depth) return;
+
+      for (const link of registry.crossLinks) {
+        const isFrom = link.from.repo === repoName ||
+          Object.entries(config.repos).some(([gp, rn]) => gp === link.from.repo && rn === repoName);
+        const isTo = link.to.repo === repoName ||
+          Object.entries(config.repos).some(([gp, rn]) => gp === link.to.repo && rn === repoName);
+
+        let remoteRepoGroupPath: string | null = null;
+        let linkDirection: 'outgoing' | 'incoming' | null = null;
+
+        if (isFrom && (direction === 'downstream' || direction === 'both')) {
+          remoteRepoGroupPath = link.to.repo;
+          linkDirection = 'outgoing';
+        } else if (isTo && (direction === 'upstream' || direction === 'both')) {
+          remoteRepoGroupPath = link.from.repo;
+          linkDirection = 'incoming';
+        }
+
+        if (!remoteRepoGroupPath || !linkDirection) continue;
+
+        // Find registry name for remote repo
+        const remoteRegistryName = config.repos[remoteRepoGroupPath];
+        if (!remoteRegistryName || visited.has(remoteRegistryName)) continue;
+        visited.add(remoteRegistryName);
+
+        let remoteContext: unknown = null;
+        try {
+          const remoteRepo = await this.port.resolveRepo(remoteRegistryName);
+          // Get context for the connected symbol
+          const remoteSymbol =
+            linkDirection === 'outgoing' ? link.to.symbolRef.name : link.from.symbolRef.name;
+          remoteContext = await this.port.query(remoteRepo, {
+            query: remoteSymbol,
+            limit: 3,
+            max_symbols: 5,
+            include_content: false,
+          });
+        } catch {
+          // Remote repo not accessible
+        }
+
+        crossConnections.push({
+          direction: linkDirection,
+          link,
+          remoteRepo: remoteRepoGroupPath,
+          remoteContext,
+        });
+
+        // Recurse into the remote repo so depth > 1 actually traverses further.
+        // `visited` (closed over above) prevents cycles.
+        await findConnections(remoteRegistryName, currentDepth + 1);
+      }
+    };
+
+    // Find connections from source repo
+    const sourceGroupPath = Object.entries(config.repos)
+      .find(([, rn]) => rn === sourceRepo!.name)?.[0] || sourceRepo.name;
+    await findConnections(sourceGroupPath, 1);
+
+    return {
+      group: name,
+      symbol,
+      sourceRepo: sourceRepo.name,
+      localContext,
+      crossConnections: crossConnections.map((cc) => ({
+        direction: cc.direction,
+        remoteRepo: cc.remoteRepo,
+        contractId: cc.link.contractId,
+        contractType: cc.link.type,
+        matchType: cc.link.matchType,
+        confidence: cc.link.confidence,
+        from: cc.link.from,
+        to: cc.link.to,
+        remoteContext: cc.remoteContext,
+      })),
+      totalCrossLinks: crossConnections.length,
+    };
+  }
+
+  /**
+   * Auto-discover indexed repos in a directory and create a group with code-level dependency detection.
+   */
+  async groupDiscover(params: Record<string, unknown>): Promise<unknown> {
+    const directory = typeof params.directory === 'string' ? params.directory.trim() : '';
+    const repoPaths = Array.isArray(params.repoPaths) ? (params.repoPaths as string[]) : [];
+    const groupName = typeof params.name === 'string' ? params.name.trim() : 'workspace';
+    const force = Boolean(params.force);
+    const skipSync = Boolean(params.skipSync);
+
+    if (!directory && repoPaths.length === 0) return { error: 'directory or repoPaths is required' };
+
+    const repos: Record<string, string> = {};
+    const packages: Record<string, Record<string, string>> = {};
+    const discoveredRepos: Array<{
+      name: string;
+      path: string;
+      packageName: string | null;
+    }> = [];
+
+    if (repoPaths.length > 0) {
+      // Explicit repo paths mode
+      for (const repoPath of repoPaths) {
+        const resolvedPath = path.resolve(repoPath);
+        const metaPath = path.join(resolvedPath, '.gitnexus', 'meta.json');
+
+        let metaExists = false;
+        try {
+          await fsp.access(metaPath);
+          metaExists = true;
+        } catch {
+          // Not indexed
+        }
+        if (!metaExists) {
+          return { error: `Repo at ${resolvedPath} is not indexed. Run 'gitnexus analyze' there first.` };
+        }
+
+        const dirName = path.basename(resolvedPath);
+        let registryName: string | null = null;
+        try {
+          const repoHandle = await this.port.resolveRepo(dirName);
+          registryName = repoHandle.name;
+        } catch {
+          try {
+            const repoHandle = await this.port.resolveRepo(resolvedPath);
+            registryName = repoHandle.name;
+          } catch {
+            registryName = dirName;
+          }
+        }
+
+        repos[dirName] = registryName;
+
+        const manifest = readNpmManifest(resolvedPath);
+        discoveredRepos.push({
+          name: registryName,
+          path: resolvedPath,
+          packageName: manifest?.packageName ?? null,
+        });
+      }
+    } else {
+      // Directory scan mode
+      let entries: import('node:fs').Dirent[];
+      try {
+        entries = await fsp.readdir(directory, { withFileTypes: true });
+      } catch {
+        return { error: `Cannot read directory: ${directory}` };
+      }
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+
+        const repoPath = path.join(directory, entry.name);
+        const metaPath = path.join(repoPath, '.gitnexus', 'meta.json');
+
+        let metaExists = false;
+        try {
+          await fsp.access(metaPath);
+          metaExists = true;
+        } catch {
+          // Not indexed
+        }
+        if (!metaExists) continue;
+
+        // Find the registry name for this repo
+        let registryName: string | null = null;
+        try {
+          const repoHandle = await this.port.resolveRepo(entry.name);
+          registryName = repoHandle.name;
+        } catch {
+          // Try resolving by path
+          try {
+            const repoHandle = await this.port.resolveRepo(repoPath);
+            registryName = repoHandle.name;
+          } catch {
+            // Use directory name as fallback
+            registryName = entry.name;
+          }
+        }
+
+        const groupPath = entry.name;
+        repos[groupPath] = registryName;
+
+        // Read package manifest for auto-discovery
+        const manifest = readNpmManifest(repoPath);
+        discoveredRepos.push({
+          name: registryName,
+          path: repoPath,
+          packageName: manifest?.packageName ?? null,
+        });
+      }
+    } // end else (directory scan mode)
+
+    if (Object.keys(repos).length === 0) {
+      return { error: `No indexed repos found. Run 'gitnexus analyze' in each repo first.` };
+    }
+
+    // Build packages mapping from discovered manifests
+    const pkgToGroupPath = new Map<string, string>();
+    for (const repo of discoveredRepos) {
+      if (repo.packageName) {
+        const groupPath = Object.entries(repos).find(([, name]) => name === repo.name)?.[0];
+        if (groupPath) pkgToGroupPath.set(repo.packageName, groupPath);
+      }
+    }
+
+    // Create the group
+    const gitnexusDir = getDefaultGitnexusDir();
+    const groupDir = await createGroupDir(gitnexusDir, groupName, force);
+
+    // Write a populated group.yaml
+    const { createRequire } = await import('node:module');
+    const _require = createRequire(import.meta.url);
+    const yaml = _require('js-yaml') as typeof import('js-yaml');
+
+    const config = {
+      version: 1,
+      name: groupName,
+      description: `Auto-discovered from ${directory}`,
+      repos,
+      links: [],
+      packages,
+      detect: {
+        http: true,
+        grpc: true,
+        topics: true,
+        shared_libs: true,
+        embedding_fallback: false,
+      },
+      matching: {
+        bm25_threshold: 0.7,
+        embedding_threshold: 0.65,
+        max_candidates_per_step: 3,
+      },
+    };
+
+    await fsp.writeFile(path.join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
+
+    // Optionally run sync
+    let syncResult = null;
+    if (!skipSync) {
+      syncResult = await syncGroup(config, {
+        groupDir,
+        exactOnly: true,
+      });
+    }
+
+    return {
+      group: groupName,
+      groupDir,
+      repos: discoveredRepos.map((r) => ({
+        name: r.name,
+        packageName: r.packageName,
+      })),
+      repoCount: Object.keys(repos).length,
+      packageMappings: Object.fromEntries(pkgToGroupPath),
+      synced: !skipSync,
+      ...(syncResult
+        ? {
+            contracts: syncResult.contracts.length,
+            crossLinks: syncResult.crossLinks.length,
+          }
+        : {}),
     };
   }
 }

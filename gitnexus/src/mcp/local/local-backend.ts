@@ -215,9 +215,7 @@ export class LocalBackend {
     if (!this.groupToolSvc) {
       const port: GroupToolPort = {
         resolveRepo: (p) => this.resolveRepo(p),
-        impact: (r, p) => this.impact(r as RepoHandle, p),
         query: (r, p) => this.query(r as RepoHandle, p),
-        impactByUid: (id, uid, d, o) => this.impactByUid(id, uid, d, o),
       };
       this.groupToolSvc = new GroupService(port);
     }
@@ -2820,30 +2818,22 @@ export class LocalBackend {
   private handleGroupTool(method: string, params: Record<string, unknown>): Promise<unknown> {
     switch (method) {
       case 'group_list':
-        return this.groupList(params);
+        return this.getGroupService().groupList(params);
       case 'group_sync':
-        return this.groupSync(params);
+        return this.getGroupService().groupSync(params);
       case 'group_contracts':
-        return this.groupContracts(params);
+        return this.getGroupService().groupContracts(params);
       case 'group_query':
         return this.groupQuery(params);
       case 'group_status':
         return this.groupStatus(params);
+      case 'group_graph':
+        return this.groupGraph(params);
+      case 'group_discover':
+        return this.groupDiscover(params);
       default:
         throw new Error(`Unknown group tool: ${method}`);
     }
-  }
-
-  private async groupList(params: Record<string, unknown>): Promise<unknown> {
-    return this.getGroupService().groupList(params);
-  }
-
-  private async groupSync(params: Record<string, unknown>): Promise<unknown> {
-    return this.getGroupService().groupSync(params);
-  }
-
-  private async groupContracts(params: Record<string, unknown>): Promise<unknown> {
-    return this.getGroupService().groupContracts(params);
   }
 
   private async groupQuery(params: Record<string, unknown>): Promise<unknown> {
@@ -2854,6 +2844,16 @@ export class LocalBackend {
   private async groupStatus(params: Record<string, unknown>): Promise<unknown> {
     await this.refreshRepos();
     return this.getGroupService().groupStatus(params);
+  }
+
+  private async groupGraph(params: Record<string, unknown>): Promise<unknown> {
+    await this.refreshRepos();
+    return this.getGroupService().groupGraph(params);
+  }
+
+  private async groupDiscover(params: Record<string, unknown>): Promise<unknown> {
+    await this.refreshRepos();
+    return this.getGroupService().groupDiscover(params);
   }
 
   /**
