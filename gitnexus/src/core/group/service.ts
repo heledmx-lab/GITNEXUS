@@ -171,13 +171,10 @@ export class GroupService {
       }
     > = {};
 
-    const fsp = await import('node:fs/promises');
-    const pathMod = await import('node:path');
-
     for (const [repoPath, registryName] of Object.entries(config.repos)) {
       try {
         const repoObj = await this.port.resolveRepo(registryName);
-        const metaPath = pathMod.join(repoObj.storagePath, 'meta.json');
+        const metaPath = path.join(repoObj.storagePath, 'meta.json');
         const metaRaw = await fsp.readFile(metaPath, 'utf-8').catch(() => '{}');
         const meta = JSON.parse(metaRaw) as { lastCommit?: string; indexedAt?: string };
 
@@ -336,6 +333,10 @@ export class GroupService {
           remoteRepo: remoteRepoGroupPath,
           remoteContext,
         });
+
+        // Recurse into the remote repo so depth > 1 actually traverses further.
+        // `visited` (closed over above) prevents cycles.
+        await findConnections(remoteRegistryName, currentDepth + 1);
       }
     };
 
