@@ -270,7 +270,7 @@ const spawnGitNexusServer = (): ChildProcess => {
     [getGitNexusCliEntry(), 'serve', '--host', GITNEXUS_HOST],
     {
       cwd: getGitNexusRuntimeDir(),
-      env: getNodeProcessEnvironment(),
+      env: getNodeProcessEnvironment({ GITNEXUS_DISABLE_MCP_HTTP: '1' }),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     },
@@ -656,6 +656,10 @@ const registerWindowIpcHandlers = (): void => {
 
 const showStartupError = (error: unknown): void => {
   console.error('[gitnexus-desktop] Startup failed.', error);
+
+  if (IS_DESKTOP_SMOKE_TEST) {
+    return;
+  }
 
   if (isAddressInUseError(error)) {
     dialog.showErrorBox(
