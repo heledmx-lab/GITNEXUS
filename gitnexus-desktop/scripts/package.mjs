@@ -135,7 +135,7 @@ const getRuntimeDependencyClosure = () => {
   return [...visited].filter((packageName) => fs.existsSync(getNodeModulePath(packageName))).sort();
 };
 
-const packagedRuntimeNodeModules = getRuntimeDependencyClosure();
+let packagedRuntimeNodeModules = [];
 
 const builderArgs = process.argv.slice(2);
 const requestedTargets = builderArgs.filter((argument) => argument in supportedTargetHosts);
@@ -486,6 +486,7 @@ assertSupportedHostForRequestedTargets();
 ensureDesktopToolchainHealthy();
 
 runCommand('node scripts/ensure-gitnexus-runtime.mjs', packageRoot);
+packagedRuntimeNodeModules = getRuntimeDependencyClosure();
 
 runCommand('npm run bundle', packageRoot);
 

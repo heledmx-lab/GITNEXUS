@@ -169,6 +169,7 @@ const gitnexusDesktopRuntimeDependencyNames = [
 const unmanagedGitNexusRuntimeDependencyNames = Object.keys(gitnexusPackageJson.dependencies ?? {})
   .filter((packageName) => !gitnexusDesktopRuntimeDependencyNames.includes(packageName))
   .sort();
+const gitnexusDirectDependencyNames = Object.keys(gitnexusPackageJson.dependencies ?? {}).sort();
 
 const gitnexusDesktopBuildDependencyNames = ['@types/node', 'gitnexus-shared', 'typescript'];
 
@@ -182,6 +183,14 @@ const gitnexusDesktopBuildDependencies = getDependencySubset(
   gitnexusDesktopBuildDependencyNames,
   { 'gitnexus-shared': `file:${sharedRoot}` },
 );
+const gitnexusDesktopBuildRuntimeDependencies = getDependencySubset(
+  gitnexusPackageJson.dependencies ?? {},
+  gitnexusDirectDependencyNames,
+);
+const gitnexusDesktopBuildRepairDependencies = {
+  ...gitnexusDesktopBuildRuntimeDependencies,
+  ...gitnexusDesktopBuildDependencies,
+};
 
 const gitnexusDesktopRuntimeInstallMarkerPaths = [
   ...gitnexusDesktopRuntimeDependencyNames.map((packageName) =>
@@ -199,9 +208,14 @@ const gitnexusDesktopRuntimeResolutionChecks = [
   'js-yaml',
 ];
 
-const gitnexusDesktopBuildInstallMarkerPaths = gitnexusDesktopBuildDependencyNames.map(
-  (packageName) => getNodeModulePackageJsonPath(gitnexusRoot, packageName),
-);
+const gitnexusDesktopBuildInstallMarkerPaths = [
+  ...gitnexusDirectDependencyNames.map((packageName) =>
+    getNodeModulePackageJsonPath(gitnexusRoot, packageName),
+  ),
+  ...gitnexusDesktopBuildDependencyNames.map((packageName) =>
+    getNodeModulePackageJsonPath(gitnexusRoot, packageName),
+  ),
+];
 
 const gitnexusRuntimeInputs = [
   path.join(gitnexusRoot, 'src'),
@@ -549,10 +563,7 @@ if (!existsSync(path.join(gitnexusWebRoot, 'node_modules', 'vite'))) {
 if (getOldestOutputMtimeMs(gitnexusRuntimeOutputs) === 0 || isGitNexusBuildStale()) {
   if (isGitNexusBuildInstallStale()) {
     repairGitNexusPackages(
-      {
-        ...gitnexusDesktopRuntimeDependencies,
-        ...gitnexusDesktopBuildDependencies,
-      },
+      gitnexusDesktopBuildRepairDependencies,
       'Repairing GitNexus build tooling',
     );
   }
