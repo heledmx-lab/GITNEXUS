@@ -169,6 +169,7 @@ export async function callLLM(
 
   const MAX_RETRIES = 3;
   let lastError: Error | null = null;
+  let switchedTokenParam = false;
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
@@ -207,6 +208,28 @@ export async function callLLM(
         // Server error — retry with backoff
         if (response.status >= 500 && attempt < MAX_RETRIES - 1) {
           await sleep((attempt + 1) * 2000);
+          continue;
+        }
+
+        // Auto-switch max_tokens -> max_completion_tokens when the model rejects it
+        let tokenErrMsg = errorText;
+        try {
+          const parsed = JSON.parse(errorText);
+          if (parsed?.error?.message) tokenErrMsg = parsed.error.message;
+        } catch { /* use raw errorText */ }
+        if (
+          !switchedTokenParam &&
+          response.status === 400 &&
+          /['"]max_tokens['"]/.test(tokenErrMsg) &&
+          body.max_tokens !== undefined
+        ) {
+          console.warn(
+            '[gitnexus] Warning: model rejected max_tokens; retrying with max_completion_tokens.',
+          );
+          switchedTokenParam = true;
+          body.max_completion_tokens = body.max_tokens;
+          delete body.max_tokens;
+          attempt--;
           continue;
         }
 

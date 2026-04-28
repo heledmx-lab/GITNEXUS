@@ -5,6 +5,7 @@
  * module tree, and metadata — viewable offline in any browser.
  */
 
+import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 
@@ -61,18 +62,36 @@ function esc(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/**
+ * Serialize a value to JSON with HTML-significant characters Unicode-escaped.
+ * `<`, `>`, and `&` are replaced with `\u003c`, `\u003e`, `\u0026` so the
+ * result is safe to embed inside a `<script>` tag without the HTML parser
+ * mis-interpreting the content (e.g. a literal `</script>` in a string).
+ *
+ * Replacement order matters: `<` and `>` are replaced first because their
+ * replacements (`\u003c`, `\u003e`) contain no `&`, so the final `&` pass
+ * cannot double-escape them.
+ */
+export function safeJSON(v: unknown): string {
+  const s = JSON.stringify(v);
+  if (s === undefined) return 'null';
+  return s
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026');
+}
+
 function buildHTML(
   projectName: string,
   moduleTree: ModuleTreeNode[],
   pages: Record<string, string>,
   meta: Record<string, unknown> | null,
 ): string {
-  // Embed data as JSON inside the HTML.
-  // Escape </script> sequences so they don't prematurely close the <script> tag.
-  const escScript = (s: string) => s.replace(/<\//g, '<\\/');
-  const pagesJSON = escScript(JSON.stringify(pages));
-  const treeJSON = escScript(JSON.stringify(moduleTree));
-  const metaJSON = escScript(JSON.stringify(meta));
+  const pagesJSON = safeJSON(pages);
+  const treeJSON = safeJSON(moduleTree);
+  const metaJSON = safeJSON(meta);
+
+  const nonce = randomBytes(16).toString('base64');
 
   const parts: string[] = [];
 
@@ -82,10 +101,11 @@ function buildHTML(
   parts.push('<head>');
   parts.push('<meta charset="UTF-8">');
   parts.push('<meta name="viewport" content="width=device-width, initial-scale=1.0">');
+  parts.push(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src data: https:;">`);
   parts.push('<title>' + esc(projectName) + ' — Wiki</title>');
-  parts.push('<script src="https://cdn.jsdelivr.net/npm/marked@11.0.0/marked.min.js"><\/script>');
+  parts.push(`<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/marked@11.0.0/marked.min.js"><\/script>`);
   parts.push(
-    '<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"><\/script>',
+    `<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"><\/script>`,
   );
   parts.push('<style>');
   parts.push(CSS);
@@ -119,7 +139,7 @@ function buildHTML(
   parts.push('</div>');
 
   // ── Script ──
-  parts.push('<script>');
+  parts.push(`<script nonce="${nonce}">`);
   parts.push('var PAGES = ' + pagesJSON + ';');
   parts.push('var TREE = ' + treeJSON + ';');
   parts.push('var META = ' + metaJSON + ';');
