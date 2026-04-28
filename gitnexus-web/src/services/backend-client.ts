@@ -423,7 +423,7 @@ export const fetchGraph = async (
     .join('&');
   const url = `${_backendUrl}/api/graph${params ? `?${params}` : ''}`;
   // Large repos can take a while to serialize the graph — use an elevated timeout
-  const response = await fetchWithTimeout(url, { signal: opts?.signal }, 120_000);
+  const response = await fetchWithTimeout(url, { signal: opts?.signal }, 300_000);
   await assertOk(response);
 
   const contentType = response.headers.get('Content-Type') || '';

@@ -802,7 +802,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }
   });
 
-  // Get full graph
+  // Get full graph — streamed as chunked JSON to avoid buffering the entire
+  // response in memory. This keeps RSS flat for large repos (70K+ nodes).
   app.get('/api/graph', async (req, res) => {
     try {
       const entry = await resolveRepo(requestedRepo(req));
