@@ -44,6 +44,8 @@ export interface PipelineOptions {
   skipGraphPhases?: boolean;
   /** Force sequential parsing (no worker pool). Useful for testing the sequential path. */
   skipWorkers?: boolean;
+  /** Previous per-file hashes; when provided, parse only files whose hash changed. */
+  previousFileHashes?: Record<string, string>;
   /**
    * @internal Test-only override for worker-pool gating thresholds.
    * When unset, production defaults apply (15 files OR 512 KB total bytes).
@@ -97,24 +99,27 @@ export const runPipelineFromRepo = async (
   repoPath: string,
   onProgress: (progress: PipelineProgress) => void,
   options?: PipelineOptions,
+  previousFileHashes?: Record<string, string>,
 ): Promise<PipelineResult> => {
   const graph = createKnowledgeGraph();
   const pipelineStart = Date.now();
 
-  const phases = buildPhaseList(options);
+  const pipelineOptions = previousFileHashes ? { ...options, previousFileHashes } : options;
+  const phases = buildPhaseList(pipelineOptions);
 
   const results = await runPipeline(phases, {
     repoPath,
     graph,
     onProgress,
-    options,
+    options: pipelineOptions,
     pipelineStart,
   });
 
   // Extract final results for the PipelineResult contract
-  const { totalFiles, usedWorkerPool } = getPhaseOutput<{
+  const { totalFiles, usedWorkerPool, fileHashes } = getPhaseOutput<{
     totalFiles: number;
     usedWorkerPool: boolean;
+    fileHashes?: Record<string, string>;
   }>(results, 'parse');
 
   let communityResult: CommunitiesOutput['communityResult'] | undefined;
@@ -146,5 +151,6 @@ export const runPipelineFromRepo = async (
     communityResult,
     processResult,
     usedWorkerPool,
+    fileHashes,
   };
 };

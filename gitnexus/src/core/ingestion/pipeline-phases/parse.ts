@@ -30,6 +30,7 @@ import type {
 import type { createResolutionContext } from '../model/resolution-context.js';
 import { runChunkedParseAndResolve } from './parse-impl.js';
 import type { ASTCache } from '../ast-cache.js';
+import { computeFileHashes, diffFileHashes } from '../../../storage/file-hasher.js';
 
 export interface ParseOutput {
   /**
@@ -64,6 +65,8 @@ export interface ParseOutput {
    * see `PipelineOptions.workerThresholdsForTest`.
    */
   readonly usedWorkerPool: boolean;
+  /** Per-file SHA-256 hashes computed during this run. */
+  readonly fileHashes?: Record<string, string>;
   /**
    * Cross-phase tree-sitter Tree cache populated by the sequential
    * parse path. Separate from the chunk-local `astCache` used *inside*
@@ -96,9 +99,31 @@ export const parsePhase: PipelinePhase<ParseOutput> = {
       'structure',
     );
 
+    const fileHashes = await computeFileHashes(ctx.repoPath, allPaths);
+    const previousFileHashes = ctx.options?.previousFileHashes;
+    let parseScannedFiles = scannedFiles;
+
+    if (previousFileHashes) {
+      const hashDiff = diffFileHashes(fileHashes, previousFileHashes);
+      const changedFileSet = new Set(hashDiff.changed);
+
+      ctx.onProgress({
+        phase: 'parsing',
+        percent: 20,
+        message: `Incremental scan: ${hashDiff.changed.length} changed, ${hashDiff.removed.length} removed, ${hashDiff.unchanged} unchanged`,
+        stats: {
+          filesProcessed: hashDiff.changed.length,
+          totalFiles,
+          nodesCreated: ctx.graph.nodeCount,
+        },
+      });
+
+      parseScannedFiles = scannedFiles.filter((file) => changedFileSet.has(file.path));
+    }
+
     const result = await runChunkedParseAndResolve(
       ctx.graph,
-      scannedFiles,
+      parseScannedFiles,
       allPaths,
       totalFiles,
       ctx.repoPath,
@@ -112,6 +137,7 @@ export const parsePhase: PipelinePhase<ParseOutput> = {
       allPaths,
       allPathSet,
       totalFiles,
+      fileHashes,
     };
   },
 };

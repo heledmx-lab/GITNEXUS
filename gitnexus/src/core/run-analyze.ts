@@ -20,6 +20,7 @@ import {
   executeWithReusedStatement,
   closeLbug,
   loadCachedEmbeddings,
+  deleteNodesForFile,
 } from './lbug/lbug-adapter.js';
 import { createSearchFTSIndexes } from './search/fts-indexes.js';
 import {
@@ -33,6 +34,7 @@ import {
 import { getCurrentCommit, getRemoteUrl, hasGitDir, getInferredRepoName } from '../storage/git.js';
 import type { CachedEmbedding } from './embeddings/types.js';
 import { generateAIContextFiles } from '../cli/ai-context.js';
+import { diffFileHashes } from '../storage/file-hasher.js';
 import { EMBEDDING_TABLE_NAME } from './lbug/schema.js';
 import { STALE_HASH_SENTINEL } from './lbug/schema.js';
 
@@ -53,6 +55,7 @@ export interface AnalyzeOptions {
    * bypass. See `allowDuplicateName` below.
    */
   force?: boolean;
+  incremental?: boolean;
   embeddings?: boolean;
   /**
    * Explicitly drop any embeddings present in the existing index instead of
@@ -247,28 +250,68 @@ export async function runFullAnalysis(
     }
   }
 
+  // ── Incremental: pass previous hashes to pipeline if applicable ───
+  const isIncremental = !!(options.incremental && existingMeta?.fileHashes && !options.force);
+  const previousFileHashes = isIncremental ? existingMeta!.fileHashes : undefined;
+
   // ── Phase 1: Full Pipeline (0–60%) ────────────────────────────────
-  const pipelineResult = await runPipelineFromRepo(repoPath, (p) => {
-    const phaseLabel = PHASE_LABELS[p.phase] || p.phase;
-    const scaled = Math.round(p.percent * 0.6);
-    const message = p.detail ? `${p.message || phaseLabel} (${p.detail})` : p.message || phaseLabel;
-    progress(p.phase, scaled, message);
-  });
+  const pipelineResult = await runPipelineFromRepo(
+    repoPath,
+    (p) => {
+      const phaseLabel = PHASE_LABELS[p.phase] || p.phase;
+      const scaled = Math.round(p.percent * 0.6);
+      const message = p.detail
+        ? `${p.message || phaseLabel} (${p.detail})`
+        : p.message || phaseLabel;
+      progress(p.phase, scaled, message);
+    },
+    undefined,
+    previousFileHashes,
+  );
 
   // ── Phase 2: LadybugDB (60–85%) ──────────────────────────────────
   progress('lbug', 60, 'Loading into LadybugDB...');
 
-  await closeLbug();
-  const lbugFiles = [lbugPath, `${lbugPath}.wal`, `${lbugPath}.lock`];
-  for (const f of lbugFiles) {
-    try {
-      await fs.rm(f, { recursive: true, force: true });
-    } catch {
-      /* swallow */
+  let incrementalDeletedNodes = 0;
+  let incrementalDeletedFiles = 0;
+  let fileHashesForMeta = pipelineResult.fileHashes;
+
+  if (isIncremental) {
+    const hashDiff = diffFileHashes(pipelineResult.fileHashes ?? {}, existingMeta!.fileHashes);
+    const filesToDelete = [...hashDiff.changed, ...hashDiff.removed];
+
+    await initLbug(lbugPath);
+
+    for (const filePath of filesToDelete) {
+      try {
+        const { deletedNodes } = await deleteNodesForFile(filePath);
+        incrementalDeletedNodes += deletedNodes;
+        incrementalDeletedFiles++;
+      } catch {
+        /* file may not have been indexed — skip */
+      }
     }
+
+    const mergedHashes: Record<string, string> = { ...existingMeta!.fileHashes };
+    for (const file of hashDiff.removed) delete mergedHashes[file];
+    for (const [file, hash] of Object.entries(pipelineResult.fileHashes ?? {})) {
+      mergedHashes[file] = hash;
+    }
+    fileHashesForMeta = mergedHashes;
+  } else {
+    await closeLbug();
+    const lbugFiles = [lbugPath, `${lbugPath}.wal`, `${lbugPath}.lock`];
+    for (const f of lbugFiles) {
+      try {
+        await fs.rm(f, { recursive: true, force: true });
+      } catch {
+        /* swallow */
+      }
+    }
+
+    await initLbug(lbugPath);
   }
 
-  await initLbug(lbugPath);
   try {
     // All work after initLbug is wrapped in try/finally to ensure closeLbug()
     // is called even if an error occurs — the module-level singleton DB handle
@@ -379,6 +422,12 @@ export async function runFullAnalysis(
       /* table may not exist if embeddings never ran */
     }
 
+    if (isIncremental && incrementalDeletedFiles > 0) {
+      log(
+        `  Incremental: deleted ${incrementalDeletedNodes} nodes from ${incrementalDeletedFiles} files, re-parsed ${incrementalDeletedFiles} files`,
+      );
+    }
+
     const meta = {
       repoPath,
       lastCommit: currentCommit,
@@ -398,6 +447,7 @@ export async function runFullAnalysis(
         processes: pipelineResult.processResult?.stats.totalProcesses,
         embeddings: embeddingCount,
       },
+      fileHashes: fileHashesForMeta,
     };
     await saveMeta(storagePath, meta);
     // Forward the --name alias and the registry-collision bypass bit.
