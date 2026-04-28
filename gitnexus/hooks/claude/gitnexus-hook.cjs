@@ -95,7 +95,7 @@ function extractPattern(toolName, toolInput) {
         continue;
       }
       if (!foundCmd) {
-        if (/\brg$|\bgrep$/.test(token)) foundCmd = true;
+        if (/\brg\b|\bgrep\b/.test(token)) foundCmd = true;
         continue;
       }
       if (token.startsWith('-')) {
