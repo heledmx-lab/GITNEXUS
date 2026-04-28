@@ -363,6 +363,19 @@ export async function runFullAnalysis(
         { repoName: projectName, serverName },
         existingEmbeddings,
       );
+
+      // Release ONNX Runtime session to prevent its C++ atexit handlers from
+      // racing with LadybugDB cleanup during process.exit() (#38, #40).
+      const disposeEmbedderBestEffort = async (): Promise<void> => {
+        try {
+          const { disposeEmbedder } = await import('./embeddings/embedder.js');
+          await disposeEmbedder();
+        } catch {
+          /* best-effort */
+        }
+      };
+
+      await disposeEmbedderBestEffort();
     }
 
     // ── Phase 5: Finalize (98–100%) ───────────────────────────────────
@@ -462,7 +475,16 @@ export async function runFullAnalysis(
       pipelineResult,
     };
   } catch (err) {
-    // Ensure LadybugDB is closed even on error
+    // Ensure native resources are closed even on error to prevent
+    // C++ atexit destructor races during process.exit() (#38, #40).
+    if (options.embeddings) {
+      try {
+        const { disposeEmbedder } = await import('./embeddings/embedder.js');
+        await disposeEmbedder();
+      } catch {
+        /* swallow */
+      }
+    }
     try {
       await closeLbug();
     } catch {
