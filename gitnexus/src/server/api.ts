@@ -29,7 +29,6 @@ import { hybridSearch } from '../core/search/hybrid-search.js';
 // Embedding imports are lazy (dynamic import) to avoid loading onnxruntime-node
 // at server startup — crashes on unsupported Node ABI versions (#89)
 import { LocalBackend } from '../mcp/local/local-backend.js';
-import { mountMCPEndpoints } from './mcp-http.js';
 import { fork } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { JobManager } from './analyze-job.js';
@@ -524,6 +523,7 @@ const requestedRepo = (req: express.Request): string | undefined => {
 };
 
 export const createServer = async (port: number, host: string = '127.0.0.1') => {
+  const shouldDisableMcpHttp = process.env.GITNEXUS_DISABLE_MCP_HTTP === '1';
   const app = express();
   app.disable('x-powered-by');
 
@@ -560,7 +560,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   // Initialize MCP backend (multi-repo, shared across all MCP sessions)
   const backend = new LocalBackend();
   await backend.init();
-  const cleanupMcp = mountMCPEndpoints(app, backend);
+  let cleanupMcp = async () => {};
+
+  if (!shouldDisableMcpHttp) {
+    const { mountMCPEndpoints } = await import('./mcp-http.js');
+    cleanupMcp = mountMCPEndpoints(app, backend);
+  }
+
   const jobManager = new JobManager();
 
   // Shared repo lock — prevents concurrent analyze + embed on the same repo path,
