@@ -194,6 +194,7 @@ describe('LocalBackend.callTool', () => {
   });
 
   it('skips vector index query when VECTOR is unsupported by the platform', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     platformMocks.isVectorExtensionSupportedByPlatform.mockReturnValue(false);
     (executeQuery as any).mockImplementation(async (_repoId: string, cypher: string) => {
       if (cypher.includes('COUNT(*) AS cnt')) return [{ cnt: 1 }];
@@ -202,11 +203,26 @@ describe('LocalBackend.callTool', () => {
     });
     (executeParameterized as any).mockResolvedValue([]);
 
-    await backend.callTool('query', { query: 'auth' });
+    try {
+      await backend.callTool('query', { query: 'auth' });
 
-    const queries = (executeQuery as any).mock.calls.map(([, cypher]: [string, string]) => cypher);
-    expect(queries.some((cypher: string) => cypher.includes('QUERY_VECTOR_INDEX'))).toBe(false);
-    expect(queries.some((cypher: string) => cypher.includes('MATCH (e:CodeEmbedding)'))).toBe(true);
+      const queries = (executeQuery as any).mock.calls.map(
+        ([, cypher]: [string, string]) => cypher,
+      );
+      expect(queries.some((cypher: string) => cypher.includes('QUERY_VECTOR_INDEX'))).toBe(false);
+      expect(
+        queries.some(
+          (cypher: string) =>
+            cypher.includes('RETURN e.nodeId AS nodeId') &&
+            cypher.includes('e.embedding AS embedding'),
+        ),
+      ).toBe(true);
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining('GitNexus [query:vector]: VECTOR index unavailable'),
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it('query tool returns error for empty query', async () => {

@@ -1100,6 +1100,15 @@ export class LocalBackend {
         } catch {
           bestChunks = new Map();
         }
+      } else {
+        // Rare diagnostic: surface why we fell back to the exact scan path so
+        // operators can see at a glance that the VECTOR extension is missing on
+        // this runtime (e.g. Windows builds without the optional native
+        // dependency). Kept always-on to match the `logQueryTiming` convention
+        // in this file — the message fires at most once per semantic search.
+        console.error(
+          'GitNexus [query:vector]: VECTOR index unavailable for this runtime; using exact scan fallback',
+        );
       }
 
       if (bestChunks.size === 0) {
