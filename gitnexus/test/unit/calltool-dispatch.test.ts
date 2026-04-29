@@ -206,9 +206,7 @@ describe('LocalBackend.callTool', () => {
 
     const queries = (executeQuery as any).mock.calls.map(([, cypher]: [string, string]) => cypher);
     expect(queries.some((cypher: string) => cypher.includes('QUERY_VECTOR_INDEX'))).toBe(false);
-    expect(queries.some((cypher: string) => cypher.includes('MATCH (e:CodeEmbedding)'))).toBe(
-      true,
-    );
+    expect(queries.some((cypher: string) => cypher.includes('MATCH (e:CodeEmbedding)'))).toBe(true);
   });
 
   it('query tool returns error for empty query', async () => {
