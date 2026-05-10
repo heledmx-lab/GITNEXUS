@@ -107,3 +107,9 @@ local_docs/
 .tmp/
 .agents/
 .context/
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+!.env.example
