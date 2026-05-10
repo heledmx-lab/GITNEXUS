@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gitnexus",
+  "compatibility_date": "2026-05-10",
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "gitnexus-web"
+  },
+  "compatibility_flags": [
+    "nodejs_compat"
+  ]
+}
